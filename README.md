@@ -4,11 +4,16 @@ Bot Discord untuk analisis teknikal & ringkasan fundamental saham Indonesia (BEI
 
 ## Fitur Utama
 
-- **`/analisis <kode_saham> [periode]`** — Analisis lengkap saham BEI (contoh: `BBCA`, `BBRI`, `TLKM`, `IHSG`) dengan **autocomplete** kode saham, skor sinyal, rekomendasi (`STRONG BUY`, `BUY`, `HOLD`, `SELL`, `STRONG SELL`), RSI, MA Cross 9/26, MACD, Bollinger Bands, Support/Resistance, Target Price, Stop Loss, ringkasan PER/PBV/Market Cap, serta grafik PNG.
-- **`/cari_harga <harga_min> <harga_max> [periode]`** — Cari saham BEI pada rentang harga tertentu (misal `100` s/d `200`), urutkan berdasarkan sinyal terkuat, dan tampilkan analisis lengkap + grafik kandidat teratas.
-- **`/ihsg`** — Ringkasan kondisi IHSG (`^JKSE`) beserta pantauan saham blue chip utama (`BBCA`, `BBRI`, `BMRI`, `TLKM`, `ASII`).
-- **`/screener <kategori>`** — Scan sinyal `BUY` / `SELL` / `HOLD` untuk daftar saham populer berdasarkan kategori (`bluechip`, `perbankan`, `energi`, `telko_tech`, `konsumer`).
+- **`/analisis <kode_saham> [periode]`** — Analisis lengkap saham BEI (contoh: `BBCA`, `BBRI`, `TLKM`, `IHSG`) dengan **autocomplete** kode saham, skor sinyal, rekomendasi (`STRONG BUY`, `BUY`, `HOLD`, `SELL`, `STRONG SELL`), RSI, MFI (14), OBV (Akumulasi/Distribusi), MA Cross 9/26, MACD, Bollinger Bands, Support/Resistance, Target Price & Stop Loss sesuai **fraksi harga (tick size) BEI**, ringkasan PER/PBV/Market Cap, serta grafik PNG.
+- **`/cari_harga <harga_min> <harga_max> [periode] [filter_sinyal]`** — Cari saham BEI pada rentang harga tertentu (misal `100` s/d `200`) dengan opsi filter (`semua`, `buy_only`, `sell_only`, `oversold`, `volume_tinggi`), lalu tampilkan analisis lengkap + grafik kandidat teratas.
+- **`/screener <kategori> [filter_sinyal]`** — Scan sinyal `BUY` / `SELL` / `HOLD` untuk daftar saham populer berdasarkan kategori (`bluechip`, `perbankan`, `energi`, `telko_tech`, `konsumer`) dan filter sinyal.
 - **`/bandingkan <saham1> <saham2>`** — Perbandingan dua saham BEI secara berdampingan (mendukung **autocomplete**).
+- **`/kalkulator_lot <modal> <risiko_persen> <kode_saham> [harga_beli]`** — Hitung jumlah lot maksimal BEI (1 lot = 100 lembar) sesuai batas risiko, Stop Loss, dan fraksi harga resmi BEI.
+- **`/backtest <kode_saham> [periode]`** — Uji performa historis strategi **MA Cross 9/26 + RSI** (win rate, total return vs buy & hold, dan max drawdown).
+- **`/watchlist tambah|hapus|cek`** — Simpan dan pantau daftar saham pilihan Anda secara persisten di SQLite.
+- **`/alert_tambah|alert_daftar|alert_hapus`** — Pasang notifikasi harga otomatis (dicek berkala oleh background task bot).
+- **`/jadwal_harian`** — Aktifkan ringkasan pasar BEI otomatis setiap pukul **09:05 WIB** & **16:15 WIB** (Senin–Jumat) ke channel pilihan.
+- **`/ihsg`** — Ringkasan kondisi IHSG (`^JKSE`) beserta pantauan saham blue chip utama (`BBCA`, `BBRI`, `BMRI`, `TLKM`, `ASII`).
 - **`/bantuan`** — Panduan singkat perintah bot.
 
 ## Persiapan & Konfigurasi

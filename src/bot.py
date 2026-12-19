@@ -5,20 +5,29 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from datetime import datetime
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from src.analyzer import (
     StockAnalysis,
     StockDataError,
     analyze_stock,
+    apply_screener_filter,
+    backtest_stock,
+    calculate_lot_plan,
+    display_ticker,
+    fetch_latest_prices,
     find_stocks_in_price_range,
+    normalize_idx_ticker,
 )
 from src.chart import generate_analysis_chart
 from src.config import DISCLAIMER_TEXT, IDX_CATEGORIES, IDX_STOCK_UNIVERSE, Settings
+from src.storage import BotStorage
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,6 +35,7 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger("idx-signal-bot")
+JAKARTA_TZ = ZoneInfo("Asia/Jakarta")
 
 
 def _fmt_price(value: float | None, currency: str = "IDR") -> str:
@@ -79,14 +89,16 @@ def build_analysis_embed(analysis: StockAnalysis) -> discord.Embed:
     )
 
     rsi_text = f"{analysis.rsi_14:.1f}" if analysis.rsi_14 is not None else "-"
+    mfi_text = f"{analysis.mfi_14:.1f}" if analysis.mfi_14 is not None else "-"
     ma9_text = _fmt_price(analysis.ma_9, analysis.currency)
     ma26_text = _fmt_price(analysis.ma_26, analysis.currency)
     embed.add_field(
         name="Indikator Teknikal",
         value=(
-            f"**RSI (14):** {rsi_text}\n"
+            f"**RSI / MFI (14):** {rsi_text} / {mfi_text}\n"
             f"**MA 9 / MA 26:** {ma9_text} / {ma26_text}\n"
-            f"**MA Cross:** {analysis.ma_cross_status}"
+            f"**MA Cross:** {analysis.ma_cross_status}\n"
+            f"**OBV:** {analysis.obv_trend}"
         ),
         inline=True,
     )
@@ -121,12 +133,14 @@ def build_analysis_embed(analysis: StockAnalysis) -> discord.Embed:
 
 
 class IDXStockBot(commands.Bot):
-    """Discord bot with slash commands for Indonesian stock analysis."""
+    """Discord bot with slash commands and background alerts for Indonesian stocks."""
 
     def __init__(self, settings: Settings) -> None:
         intents = discord.Intents.default()
         super().__init__(command_prefix=settings.command_prefix, intents=intents)
         self.settings = settings
+        self.storage = BotStorage(settings.db_path)
+        self._last_daily_slot: str | None = None
 
     async def setup_hook(self) -> None:
         if self.settings.guild_id:
@@ -138,8 +152,115 @@ class IDXStockBot(commands.Bot):
             await self.tree.sync()
             logger.info("Slash commands synced globally")
 
+        self.alert_checker_loop.start()
+        self.daily_summary_loop.start()
+
+    async def close(self) -> None:
+        self.alert_checker_loop.cancel()
+        self.daily_summary_loop.cancel()
+        self.storage.close()
+        await super().close()
+
     async def on_ready(self) -> None:
         logger.info("Bot login sebagai %s (ID: %s)", self.user, self.user.id if self.user else "-")
+
+    @tasks.loop(minutes=5)
+    async def alert_checker_loop(self) -> None:
+        """Periodically check active price alerts and notify users."""
+        alerts = self.storage.get_active_alerts()
+        if not alerts:
+            return
+
+        symbols = sorted({a.symbol for a in alerts})
+        try:
+            prices = await asyncio.to_thread(fetch_latest_prices, symbols)
+        except Exception:
+            logger.warning("Gagal memeriksa harga untuk alert loop.")
+            return
+
+        for alert in alerts:
+            price = prices.get(alert.symbol)
+            if price is None:
+                continue
+            hit = (
+                (alert.condition == "above" and price >= alert.target_price)
+                or (alert.condition == "below" and price <= alert.target_price)
+            )
+            if not hit:
+                continue
+
+            self.storage.mark_alert_triggered(alert.id)
+            channel = self.get_channel(alert.channel_id)
+            if isinstance(channel, discord.abc.Messageable):
+                cond_label = "naik menembus" if alert.condition == "above" else "turun menyentuh"
+                code = display_ticker(alert.symbol)
+                await channel.send(
+                    f"🔔 <@{alert.user_id}> **Price Alert #{alert.id} Terpenuhi!**\n"
+                    f"Saham **{code}** {cond_label} target **{_fmt_price(alert.target_price)}** "
+                    f"(Harga saat ini: **{_fmt_price(price)}**)."
+                )
+
+    @alert_checker_loop.before_loop
+    async def before_alert_checker(self) -> None:
+        await self.wait_until_ready()
+
+    @tasks.loop(minutes=1)
+    async def daily_summary_loop(self) -> None:
+        """Send scheduled daily IDX summary at 09:05 and 16:15 WIB on weekdays."""
+        now = datetime.now(JAKARTA_TZ)
+        if now.weekday() >= 5:  # Saturday / Sunday
+            return
+
+        hhmm = now.strftime("%H:%M")
+        if hhmm not in {"09:05", "16:15"}:
+            return
+
+        slot_key = f"{now.strftime('%Y-%m-%d')}_{hhmm}"
+        if self._last_daily_slot == slot_key:
+            return
+        self._last_daily_slot = slot_key
+
+        channels = self.storage.get_daily_channels()
+        if not channels:
+            return
+
+        tickers = ["IHSG", *IDX_CATEGORIES["bluechip"][:6]]
+        results = await asyncio.gather(
+            *(asyncio.to_thread(analyze_stock, t, "6mo") for t in tickers),
+            return_exceptions=True,
+        )
+        valid = [r for r in results if isinstance(r, StockAnalysis)]
+        if not valid:
+            return
+
+        session_label = "Pembukaan Sesi I (09:05 WIB)" if hhmm == "09:05" else "Penutupan Bursa (16:15 WIB)"
+        lines: list[str] = []
+        for item in valid:
+            _, badge = _rec_style(item.recommendation)
+            sign = "+" if item.change_pct >= 0 else ""
+            lines.append(
+                f"{badge} **{item.display_symbol}** — {_fmt_price(item.last_price)} "
+                f"({sign}{item.change_pct:.2f}%) | MA Cross: `{item.ma_cross_status}` | **{item.recommendation}**"
+            )
+
+        embed = discord.Embed(
+            title=f"🗞️ Ringkasan Pasar BEI — {session_label}",
+            description="\n".join(lines),
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(text=DISCLAIMER_TEXT)
+
+        for ch_id in channels:
+            channel = self.get_channel(ch_id)
+            if isinstance(channel, discord.abc.Messageable):
+                try:
+                    await channel.send(embed=embed)
+                except Exception:
+                    logger.warning("Gagal mengirim ringkasan harian ke channel %s", ch_id)
+
+    @daily_summary_loop.before_loop
+    async def before_daily_summary(self) -> None:
+        await self.wait_until_ready()
 
 
 async def ticker_autocomplete(
@@ -158,9 +279,84 @@ async def ticker_autocomplete(
     return choices
 
 
+class WatchlistGroup(app_commands.Group):
+    """Slash command group for managing personal IDX stock watchlist."""
+
+    def __init__(self, storage: BotStorage) -> None:
+        super().__init__(name="watchlist", description="Kelola daftar saham pantauan (watchlist) Anda")
+        self.storage = storage
+
+    @app_commands.command(name="tambah", description="Tambahkan saham ke watchlist Anda")
+    @app_commands.describe(kode_saham="Kode saham BEI, contoh: BBCA")
+    @app_commands.autocomplete(kode_saham=ticker_autocomplete)
+    async def tambah(self, interaction: discord.Interaction, kode_saham: str) -> None:
+        try:
+            symbol = normalize_idx_ticker(kode_saham)
+            added = self.storage.add_watchlist(interaction.user.id, symbol)
+            code = display_ticker(symbol)
+            if added:
+                await interaction.response.send_message(f"✅ **{code}** ditambahkan ke watchlist Anda.", ephemeral=True)
+            else:
+                await interaction.response.send_message(f"ℹ️ **{code}** sudah ada di watchlist Anda.", ephemeral=True)
+        except StockDataError as exc:
+            await interaction.response.send_message(f"⚠️ {exc}", ephemeral=True)
+
+    @app_commands.command(name="hapus", description="Hapus saham dari watchlist Anda")
+    @app_commands.describe(kode_saham="Kode saham BEI, contoh: BBCA")
+    @app_commands.autocomplete(kode_saham=ticker_autocomplete)
+    async def hapus(self, interaction: discord.Interaction, kode_saham: str) -> None:
+        try:
+            symbol = normalize_idx_ticker(kode_saham)
+            removed = self.storage.remove_watchlist(interaction.user.id, symbol)
+            code = display_ticker(symbol)
+            if removed:
+                await interaction.response.send_message(f"🗑️ **{code}** dihapus dari watchlist Anda.", ephemeral=True)
+            else:
+                await interaction.response.send_message(f"ℹ️ **{code}** tidak ditemukan di watchlist Anda.", ephemeral=True)
+        except StockDataError as exc:
+            await interaction.response.send_message(f"⚠️ {exc}", ephemeral=True)
+
+    @app_commands.command(name="cek", description="Analisis seluruh saham dalam watchlist Anda")
+    async def cek(self, interaction: discord.Interaction) -> None:
+        symbols = self.storage.get_watchlist(interaction.user.id)
+        if not symbols:
+            await interaction.response.send_message(
+                "ℹ️ Watchlist Anda masih kosong. Gunakan `/watchlist tambah <kode_saham>`.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        results = await asyncio.gather(
+            *(asyncio.to_thread(analyze_stock, sym, "6mo") for sym in symbols),
+            return_exceptions=True,
+        )
+        lines: list[str] = []
+        for sym, res in zip(symbols, results):
+            code = display_ticker(sym)
+            if isinstance(res, Exception):
+                lines.append(f"• **{code}**: Gagal memuat data")
+            else:
+                _, badge = _rec_style(res.recommendation)
+                sign = "+" if res.change_pct >= 0 else ""
+                lines.append(
+                    f"{badge} **{res.display_symbol}** — {_fmt_price(res.last_price)} "
+                    f"({sign}{res.change_pct:.2f}%) | `{res.ma_cross_status}` | **{res.recommendation}**"
+                )
+
+        embed = discord.Embed(
+            title=f"📋 Watchlist Saham {interaction.user.display_name}",
+            description="\n".join(lines),
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(text=DISCLAIMER_TEXT)
+        await interaction.followup.send(embed=embed)
+
+
 def create_bot(settings: Settings) -> IDXStockBot:
     """Create and configure bot instance with all slash commands."""
     bot = IDXStockBot(settings)
+    bot.tree.add_command(WatchlistGroup(bot.storage))
 
     @bot.tree.command(name="analisis", description="Analisis saham Indonesia (BEI/IDX) & rekomendasi BUY/SELL/HOLD")
     @app_commands.describe(
@@ -232,10 +428,14 @@ def create_bot(settings: Settings) -> IDXStockBot:
             await interaction.followup.send(f"❌ Terjadi kesalahan: {exc}", ephemeral=True)
 
     @bot.tree.command(name="screener", description="Scan sinyal BUY/SELL/HOLD untuk daftar saham populer BEI")
-    @app_commands.describe(kategori="Pilih kategori sektor/indeks saham BEI")
+    @app_commands.describe(
+        kategori="Pilih kategori sektor/indeks saham BEI",
+        filter_sinyal="Filter tambahan untuk hasil screener",
+    )
     async def screener_cmd(
         interaction: discord.Interaction,
         kategori: Literal["bluechip", "perbankan", "energi", "telko_tech", "konsumer"] = "bluechip",
+        filter_sinyal: Literal["semua", "buy_only", "sell_only", "oversold", "volume_tinggi"] = "semua",
     ) -> None:
         await interaction.response.defer(thinking=True)
         tickers = IDX_CATEGORIES.get(kategori, IDX_CATEGORIES["bluechip"])
@@ -245,6 +445,7 @@ def create_bot(settings: Settings) -> IDXStockBot:
         )
 
         valid: list[StockAnalysis] = [r for r in results if isinstance(r, StockAnalysis)]
+        valid = apply_screener_filter(valid, filter_sinyal)
         valid.sort(key=lambda x: x.score, reverse=True)
 
         lines: list[str] = []
@@ -258,8 +459,8 @@ def create_bot(settings: Settings) -> IDXStockBot:
             )
 
         embed = discord.Embed(
-            title=f"📊 Screener Saham BEI — Kategori: {kategori.upper()}",
-            description="\n".join(lines) if lines else "Tidak ada data yang berhasil dimuat.",
+            title=f"📊 Screener Saham BEI — {kategori.upper()} ({filter_sinyal})",
+            description="\n".join(lines) if lines else "Tidak ada saham yang memenuhi kriteria filter.",
             color=discord.Color.blurple(),
         )
         embed.set_footer(text=DISCLAIMER_TEXT)
@@ -297,7 +498,8 @@ def create_bot(settings: Settings) -> IDXStockBot:
                     value=(
                         f"**Harga:** {_fmt_price(item.last_price)} ({sign}{item.change_pct:.2f}%)\n"
                         f"**Skor:** `{item.score:+d}/{item.max_score}` ({item.confidence_pct}%)\n"
-                        f"**RSI (14):** {rsi}\n"
+                        f"**MA Cross:** {item.ma_cross_status}\n"
+                        f"**RSI (14):** {rsi} | **OBV:** {item.obv_trend}\n"
                         f"**PER / PBV:** {pe} / {pb}\n"
                         f"**Target / SL:** {_fmt_price(item.target_price)} / {_fmt_price(item.stop_loss)}"
                     ),
@@ -319,12 +521,14 @@ def create_bot(settings: Settings) -> IDXStockBot:
         harga_min="Harga minimum dalam Rupiah (contoh: 100)",
         harga_max="Harga maksimum dalam Rupiah (contoh: 200)",
         periode="Rentang data historis untuk analisis (default: 6mo)",
+        filter_sinyal="Filter tambahan untuk hasil pencarian",
     )
     async def cari_harga_cmd(
         interaction: discord.Interaction,
         harga_min: app_commands.Range[int, 1, 1000000],
         harga_max: app_commands.Range[int, 1, 1000000],
         periode: Literal["3mo", "6mo", "1y"] = "6mo",
+        filter_sinyal: Literal["semua", "buy_only", "sell_only", "oversold", "volume_tinggi"] = "semua",
     ) -> None:
         await interaction.response.defer(thinking=True)
         try:
@@ -334,12 +538,13 @@ def create_bot(settings: Settings) -> IDXStockBot:
                 float(harga_max),
                 periode,
                 10,
+                filter_sinyal,
             )
 
             if not results:
                 await interaction.followup.send(
-                    f"ℹ️ Tidak ditemukan saham pada daftar pantauan BEI di rentang harga "
-                    f"**Rp {harga_min:,} – Rp {harga_max:,}**. Coba perluas rentang harga."
+                    f"ℹ️ Tidak ditemukan saham BEI di rentang harga "
+                    f"**Rp {harga_min:,} – Rp {harga_max:,}** dengan filter `{filter_sinyal}`."
                 )
                 return
 
@@ -356,13 +561,13 @@ def create_bot(settings: Settings) -> IDXStockBot:
                 )
 
             note_limit = (
-                f"\n\n*Menampilkan 10 dari {total_matched} saham yang cocok.*"
+                f"\n\n*Menampilkan maks. 10 dari {total_matched} saham yang cocok di rentang harga.*"
                 if total_matched > len(results)
                 else ""
             )
 
             summary_embed = discord.Embed(
-                title=f"🔍 Saham BEI di Rentang Harga Rp {harga_min:,} – Rp {harga_max:,}",
+                title=f"🔍 Saham BEI Rp {harga_min:,} – Rp {harga_max:,} ({filter_sinyal})",
                 description="\n".join(lines) + note_limit,
                 color=discord.Color.blurple(),
             )
@@ -385,6 +590,198 @@ def create_bot(settings: Settings) -> IDXStockBot:
             logger.exception("Error saat menjalankan /cari_harga %s-%s", harga_min, harga_max)
             await interaction.followup.send(f"❌ Terjadi kesalahan: {exc}", ephemeral=True)
 
+    @bot.tree.command(
+        name="kalkulator_lot",
+        description="Hitung jumlah lot maksimal BEI (1 lot = 100 lembar) sesuai modal & manajemen risiko",
+    )
+    @app_commands.describe(
+        modal="Total modal dalam Rupiah (contoh: 10000000)",
+        risiko_persen="Batas risiko per transaksi dalam % (contoh: 2)",
+        kode_saham="Kode saham BEI (contoh: BBCA)",
+        harga_beli="Opsional: harga beli custom (kosongkan untuk pakai harga terakhir)",
+    )
+    @app_commands.autocomplete(kode_saham=ticker_autocomplete)
+    async def kalkulator_lot_cmd(
+        interaction: discord.Interaction,
+        modal: app_commands.Range[int, 100000, 100000000000],
+        risiko_persen: app_commands.Range[float, 0.1, 50.0],
+        kode_saham: str,
+        harga_beli: app_commands.Range[int, 1, 1000000] | None = None,
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+        try:
+            analysis = await asyncio.to_thread(analyze_stock, kode_saham, "6mo")
+            plan = calculate_lot_plan(
+                analysis=analysis,
+                modal=float(modal),
+                risk_pct=float(risiko_persen),
+                entry_override=float(harga_beli) if harga_beli else None,
+            )
+            embed = discord.Embed(
+                title=f"🧮 Kalkulator Lot BEI — {plan.display_symbol}",
+                color=discord.Color.teal(),
+            )
+            embed.add_field(
+                name="Parameter Risiko",
+                value=(
+                    f"**Modal:** Rp {plan.modal:,.0f}\n"
+                    f"**Risiko Maks ({plan.risk_pct:.1f}%):** Rp {plan.max_risk_rp:,.0f}\n"
+                    f"**Entry / SL / TP:** {_fmt_price(plan.entry_price)} / "
+                    f"{_fmt_price(plan.stop_loss)} / {_fmt_price(plan.target_price)}"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="Rekomendasi Ukuran Posisi",
+                value=(
+                    f"**Maksimal Beli:** `{plan.max_lots:,} lot` ({plan.total_shares:,} lembar)\n"
+                    f"**Nilai Posisi:** Rp {plan.position_value:,.0f}\n"
+                    f"**Potensi Profit (TP):** Rp {plan.potential_profit:,.0f} "
+                    f"(R:R `1 : {plan.risk_reward_ratio:.2f}`)"
+                ),
+                inline=False,
+            )
+            embed.set_footer(text="Harga disesuaikan dengan fraksi (tick size) resmi BEI. " + DISCLAIMER_TEXT)
+            await interaction.followup.send(embed=embed)
+        except StockDataError as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+
+    @bot.tree.command(
+        name="backtest",
+        description="Uji performa historis strategi MA Cross 9/26 + RSI pada saham BEI",
+    )
+    @app_commands.describe(
+        kode_saham="Kode saham BEI (contoh: BBCA)",
+        periode="Rentang data historis backtest (default: 2y)",
+    )
+    @app_commands.autocomplete(kode_saham=ticker_autocomplete)
+    async def backtest_cmd(
+        interaction: discord.Interaction,
+        kode_saham: str,
+        periode: Literal["1y", "2y", "5y"] = "2y",
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+        try:
+            res = await asyncio.to_thread(backtest_stock, kode_saham, periode)
+            color = discord.Color.green() if res.strategy_return_pct >= 0 else discord.Color.red()
+            embed = discord.Embed(
+                title=f"📈 Backtest MA Cross 9/26 + RSI — {res.display_symbol} ({res.period})",
+                description=f"Diuji pada `{res.total_bars}` hari perdagangan terakhir.",
+                color=color,
+            )
+            embed.add_field(
+                name="Statistik Performa",
+                value=(
+                    f"**Total Transaksi:** {res.total_trades} ({res.winning_trades} profit)\n"
+                    f"**Win Rate:** `{res.win_rate_pct:.1f}%`\n"
+                    f"**Return Strategi:** `{res.strategy_return_pct:+.2f}%`\n"
+                    f"**Buy & Hold Return:** `{res.buy_hold_return_pct:+.2f}%`\n"
+                    f"**Max Drawdown:** `-{res.max_drawdown_pct:.2f}%`"
+                ),
+                inline=False,
+            )
+            embed.set_footer(text=DISCLAIMER_TEXT)
+            await interaction.followup.send(embed=embed)
+        except StockDataError as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+
+    @bot.tree.command(name="alert_tambah", description="Pasang notifikasi harga otomatis untuk saham BEI")
+    @app_commands.describe(
+        kode_saham="Kode saham BEI (contoh: BBCA)",
+        harga_target="Harga target dalam Rupiah",
+        kondisi="Kondisi pemicu: otomatis, above (naik >= target), atau below (turun <= target)",
+    )
+    @app_commands.autocomplete(kode_saham=ticker_autocomplete)
+    async def alert_tambah_cmd(
+        interaction: discord.Interaction,
+        kode_saham: str,
+        harga_target: app_commands.Range[int, 1, 1000000],
+        kondisi: Literal["otomatis", "above", "below"] = "otomatis",
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        try:
+            symbol = normalize_idx_ticker(kode_saham)
+            prices = await asyncio.to_thread(fetch_latest_prices, [symbol])
+            current_price = prices.get(symbol)
+            if current_price is None:
+                await interaction.followup.send(f"⚠️ Harga saat ini untuk `{symbol}` tidak ditemukan.", ephemeral=True)
+                return
+
+            resolved_cond = kondisi
+            if resolved_cond == "otomatis":
+                resolved_cond = "above" if float(harga_target) >= current_price else "below"
+
+            channel_id = interaction.channel_id or 0
+            alert_id = bot.storage.add_alert(
+                user_id=interaction.user.id,
+                channel_id=channel_id,
+                symbol=symbol,
+                target_price=float(harga_target),
+                condition=resolved_cond,
+            )
+            cond_text = "naik ≥" if resolved_cond == "above" else "turun ≤"
+            await interaction.followup.send(
+                f"🔔 Alert **#{alert_id}** aktif: **{display_ticker(symbol)}** {cond_text} "
+                f"**{_fmt_price(float(harga_target))}** (harga saat ini: {_fmt_price(current_price)}).",
+                ephemeral=True,
+            )
+        except StockDataError as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+
+    @bot.tree.command(name="alert_daftar", description="Lihat daftar price alert aktif Anda")
+    async def alert_daftar_cmd(interaction: discord.Interaction) -> None:
+        alerts = bot.storage.get_user_alerts(interaction.user.id)
+        if not alerts:
+            await interaction.response.send_message("ℹ️ Anda belum memiliki price alert aktif.", ephemeral=True)
+            return
+
+        lines = [
+            f"• **#{a.id}** — **{display_ticker(a.symbol)}** "
+            f"({'≥' if a.condition == 'above' else '≤'} {_fmt_price(a.target_price)})"
+            for a in alerts
+        ]
+        await interaction.response.send_message(
+            "🔔 **Daftar Price Alert Aktif:**\n" + "\n".join(lines),
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="alert_hapus", description="Hapus price alert berdasarkan ID")
+    @app_commands.describe(alert_id="ID alert yang ingin dihapus (lihat di /alert_daftar)")
+    async def alert_hapus_cmd(interaction: discord.Interaction, alert_id: int) -> None:
+        deleted = bot.storage.delete_alert(alert_id, interaction.user.id)
+        if deleted:
+            await interaction.response.send_message(f"🗑️ Alert **#{alert_id}** berhasil dihapus.", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"⚠️ Alert **#{alert_id}** tidak ditemukan.", ephemeral=True)
+
+    @bot.tree.command(
+        name="jadwal_harian",
+        description="Atur channel untuk ringkasan pasar BEI otomatis (09:05 & 16:15 WIB)",
+    )
+    @app_commands.describe(
+        aktif="Aktifkan (True) atau nonaktifkan (False) ringkasan harian",
+        channel="Channel tujuan (kosongkan untuk channel saat ini)",
+    )
+    async def jadwal_harian_cmd(
+        interaction: discord.Interaction,
+        aktif: bool = True,
+        channel: discord.TextChannel | None = None,
+    ) -> None:
+        if interaction.guild_id is None:
+            await interaction.response.send_message("⚠️ Perintah ini hanya bisa dijalankan di dalam server.", ephemeral=True)
+            return
+
+        if not aktif:
+            bot.storage.set_daily_channel(interaction.guild_id, None)
+            await interaction.response.send_message("🔕 Ringkasan pasar harian dinonaktifkan untuk server ini.")
+            return
+
+        target_channel_id = channel.id if channel else interaction.channel_id
+        bot.storage.set_daily_channel(interaction.guild_id, target_channel_id)
+        await interaction.response.send_message(
+            f"✅ Ringkasan pasar BEI otomatis (09:05 & 16:15 WIB) akan dikirim ke <#{target_channel_id}>."
+        )
+
     @bot.tree.command(name="bantuan", description="Panduan penggunaan bot analisis saham BEI")
     async def bantuan_cmd(interaction: discord.Interaction) -> None:
         embed = discord.Embed(
@@ -395,12 +792,16 @@ def create_bot(settings: Settings) -> IDXStockBot:
         embed.add_field(
             name="Daftar Perintah",
             value=(
-                "• `/analisis <kode_saham> [periode]` — Analisis lengkap + chart + TP/SL (mendukung autocomplete)\n"
-                "• `/cari_harga <harga_min> <harga_max> [periode]` — Cari saham di rentang harga tertentu (misal `100` s/d `200`) & analisisnya\n"
-                "• `/ihsg` — Ringkasan IHSG & saham blue chip utama\n"
-                "• `/screener <kategori>` — Scan sinyal saham per sektor (`bluechip`, `perbankan`, `energi`, `telko_tech`, `konsumer`)\n"
-                "• `/bandingkan <saham1> <saham2>` — Bandingkan 2 saham secara berdampingan (mendukung autocomplete)\n"
-                "• `/bantuan` — Menampilkan panduan ini"
+                "• `/analisis <kode_saham> [periode]` — Analisis lengkap (RSI, MFI, OBV, MA Cross 9/26) + chart + TP/SL\n"
+                "• `/cari_harga <min> <max> [filter]` — Cari saham di rentang harga + analisisnya\n"
+                "• `/screener <kategori> [filter]` — Scan sinyal per sektor (`buy_only`, `oversold`, `volume_tinggi`, dll.)\n"
+                "• `/bandingkan <saham1> <saham2>` — Bandingkan 2 saham secara berdampingan\n"
+                "• `/kalkulator_lot <modal> <risiko%> <saham>` — Hitung jumlah lot BEI sesuai manajemen risiko\n"
+                "• `/backtest <kode_saham> [periode]` — Uji win rate strategi MA Cross 9/26 + RSI\n"
+                "• `/watchlist tambah|hapus|cek` — Kelola daftar pantauan saham Anda\n"
+                "• `/alert_tambah|alert_daftar|alert_hapus` — Notifikasi harga otomatis\n"
+                "• `/jadwal_harian` — Ringkasan pasar otomatis 09:05 & 16:15 WIB\n"
+                "• `/ihsg` — Ringkasan IHSG & saham blue chip utama"
             ),
             inline=False,
         )

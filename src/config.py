@@ -17,6 +17,7 @@ class Settings:
     guild_id: int | None
     command_prefix: str
     log_level: str
+    db_path: str
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -26,11 +27,13 @@ class Settings:
         guild_id = int(guild_raw) if guild_raw.isdigit() else None
         prefix = os.getenv("COMMAND_PREFIX", "!").strip() or "!"
         log_level = os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO"
+        db_path = os.getenv("DB_PATH", "data/bot.db").strip() or "data/bot.db"
         return cls(
             discord_token=token,
             guild_id=guild_id,
             command_prefix=prefix,
             log_level=log_level,
+            db_path=db_path,
         )
 
 
