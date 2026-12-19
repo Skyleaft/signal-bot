@@ -15,7 +15,7 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 COPY src/ ./src/
 
 # Run as non-root user
-RUN useradd --create-home --shell /bin/bash botuser && chown -R botuser:botuser /app
+RUN mkdir -p /app/data && useradd --create-home --shell /bin/bash botuser && chown -R botuser:botuser /app
 USER botuser
 
 CMD ["python", "-m", "src.bot"]

@@ -9,6 +9,9 @@ services:
       - .env
     environment:
       - TZ=Asia/Jakarta
+      - DB_PATH=/app/data/bot.db
+    volumes:
+      - ./data:/app/data
     logging:
       driver: "json-file"
       options:

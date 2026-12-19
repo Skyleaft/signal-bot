@@ -45,6 +45,8 @@ class StockAnalysis:
     bb_upper: float | None
     bb_lower: float | None
     atr_14: float | None
+    mfi_14: float | None
+    obv_trend: str
     support_20: float
     resistance_20: float
     target_price: float
@@ -80,6 +82,23 @@ def display_ticker(symbol: str) -> str:
     if symbol == IHSG_INDEX:
         return "IHSG"
     return symbol.removesuffix(".JK")
+
+
+def round_idx_tick(price: float) -> float:
+    """Round price to the nearest official IDX (BEI) tick size."""
+    if price <= 0:
+        return 1.0
+    if price < 200:
+        tick = 1.0
+    elif price < 500:
+        tick = 2.0
+    elif price < 2000:
+        tick = 5.0
+    elif price < 5000:
+        tick = 10.0
+    else:
+        tick = 25.0
+    return max(tick, round(price / tick) * tick)
 
 
 def _safe_float(val: Any) -> float | None:
@@ -159,8 +178,25 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     ).max(axis=1)
     data["ATR_14"] = tr.ewm(alpha=1.0 / 14.0, min_periods=14, adjust=False).mean()
 
-    # Volume average
+    # Volume average & OBV (On-Balance Volume)
     data["VOL_SMA_20"] = volume.rolling(window=20, min_periods=5).mean()
+    direction = np.sign(close.diff()).fillna(0.0)
+    data["OBV"] = (direction * volume).cumsum()
+    data["OBV_SMA_20"] = data["OBV"].rolling(window=20, min_periods=5).mean()
+
+    # MFI (14) - Money Flow Index
+    typical_price = (high + low + close) / 3.0
+    raw_money_flow = typical_price * volume
+    tp_diff = typical_price.diff()
+    pos_flow = raw_money_flow.where(tp_diff > 0, 0.0)
+    neg_flow = raw_money_flow.where(tp_diff < 0, 0.0)
+    pos_sum = pos_flow.rolling(window=14, min_periods=14).sum()
+    neg_sum = neg_flow.rolling(window=14, min_periods=14).sum()
+    mfi_ratio = pos_sum / neg_sum.replace(0.0, np.nan)
+    mfi = 100.0 - (100.0 / (1.0 + mfi_ratio))
+    mfi = mfi.where(neg_sum != 0.0, 100.0)
+    mfi = mfi.where(~((pos_sum == 0.0) & (neg_sum == 0.0)), 50.0)
+    data["MFI_14"] = mfi
 
     return data
 
@@ -197,6 +233,9 @@ def evaluate_signal(
     bb_upper = _safe_float(latest.get("BB_UPPER"))
     bb_lower = _safe_float(latest.get("BB_LOWER"))
     atr_14 = _safe_float(latest.get("ATR_14")) or (last_price * 0.02)
+    mfi_14 = _safe_float(latest.get("MFI_14"))
+    obv = _safe_float(latest.get("OBV"))
+    obv_sma_20 = _safe_float(latest.get("OBV_SMA_20"))
 
     volume = int(latest.get("Volume", 0) or 0)
     avg_vol_20 = _safe_float(latest.get("VOL_SMA_20")) or float(volume)
@@ -206,7 +245,7 @@ def evaluate_signal(
     resistance_20 = float(recent_20["High"].max())
 
     score = 0
-    max_score = 8
+    max_score = 10
     reasons: list[str] = []
 
     # 1. Trend Analysis (MA Cross 9 & 26)
@@ -314,7 +353,28 @@ def evaluate_signal(
             score -= 1
             reasons.append("Harga mendekati Upper Bollinger Band (area resistance).")
 
-    # 5. Volume Confirmation
+    # 5. Volume, OBV & MFI Confirmation
+    obv_trend = "-"
+    if obv is not None and obv_sma_20 is not None:
+        if obv > obv_sma_20:
+            obv_trend = "Akumulasi"
+            if change > 0:
+                score += 1
+                reasons.append("OBV di atas rata-rata (indikasi akumulasi).")
+        else:
+            obv_trend = "Distribusi"
+            if change < 0:
+                score -= 1
+                reasons.append("OBV di bawah rata-rata (indikasi distribusi).")
+
+    if mfi_14 is not None:
+        if mfi_14 < 25:
+            score += 1
+            reasons.append(f"MFI rendah ({mfi_14:.1f}), tekanan jual mulai jenuh.")
+        elif mfi_14 > 80:
+            score -= 1
+            reasons.append(f"MFI jenuh beli ({mfi_14:.1f}), waspadai koreksi.")
+
     if avg_vol_20 > 0 and volume > 0:
         vol_ratio = volume / avg_vol_20
         if vol_ratio >= 1.5 and change > 0:
@@ -349,6 +409,11 @@ def evaluate_signal(
 
     stop_loss = max(1.0, stop_loss)
     target_price = max(1.0, target_price)
+    if symbol.endswith(".JK"):
+        stop_loss = round_idx_tick(stop_loss)
+        target_price = round_idx_tick(target_price)
+        support_20 = round_idx_tick(support_20)
+        resistance_20 = round_idx_tick(resistance_20)
 
     confidence_pct = min(95, max(35, int(50 + (abs(score) / max_score) * 45)))
 
@@ -383,6 +448,8 @@ def evaluate_signal(
         bb_upper=bb_upper,
         bb_lower=bb_lower,
         atr_14=atr_14,
+        mfi_14=mfi_14,
+        obv_trend=obv_trend,
         support_20=support_20,
         resistance_20=resistance_20,
         target_price=target_price,
@@ -426,6 +493,45 @@ def analyze_stock(raw_ticker: str, period: str = "6mo") -> StockAnalysis:
     return evaluate_signal(df=df, symbol=symbol, info=info)
 
 
+def fetch_latest_prices(symbols: list[str]) -> dict[str, float]:
+    """Batch-fetch latest closing prices for a list of Yahoo Finance symbols."""
+    if not symbols:
+        return {}
+    try:
+        batch_df = yf.download(
+            tickers=symbols,
+            period="5d",
+            interval="1d",
+            group_by="ticker",
+            threads=True,
+            progress=False,
+        )
+    except Exception as exc:
+        logger.exception("Gagal mengambil data batch harga")
+        raise StockDataError(f"Gagal memindai harga saham BEI: {exc}") from exc
+
+    if batch_df is None or batch_df.empty:
+        return {}
+
+    latest_prices: dict[str, float] = {}
+    is_multi = isinstance(batch_df.columns, pd.MultiIndex)
+    for symbol in symbols:
+        try:
+            if is_multi:
+                if symbol not in batch_df.columns.get_level_values(0):
+                    continue
+                close_series = batch_df[symbol]["Close"].dropna()
+            else:
+                close_series = batch_df["Close"].dropna()
+            if not close_series.empty:
+                price = _safe_float(close_series.iloc[-1])
+                if price is not None and price > 0:
+                    latest_prices[symbol] = price
+        except Exception:
+            continue
+    return latest_prices
+
+
 def filter_tickers_by_price(
     latest_prices: dict[str, float],
     min_price: float,
@@ -446,11 +552,28 @@ def filter_tickers_by_price(
     return matched
 
 
+def apply_screener_filter(
+    results: list[StockAnalysis],
+    filter_mode: str = "semua",
+) -> list[StockAnalysis]:
+    """Filter analyzed stocks by signal, RSI, or volume criteria."""
+    if filter_mode == "buy_only":
+        return [r for r in results if "BUY" in r.recommendation]
+    if filter_mode == "sell_only":
+        return [r for r in results if "SELL" in r.recommendation]
+    if filter_mode == "oversold":
+        return [r for r in results if r.rsi_14 is not None and r.rsi_14 < 35]
+    if filter_mode == "volume_tinggi":
+        return [r for r in results if r.avg_volume_20 > 0 and (r.volume / r.avg_volume_20) >= 1.5]
+    return results
+
+
 def find_stocks_in_price_range(
     min_price: float,
     max_price: float,
     period: str = "6mo",
     limit: int = 10,
+    filter_mode: str = "semua",
 ) -> tuple[list[StockAnalysis], int]:
     """Find IDX stocks within [min_price, max_price] and analyze them.
 
@@ -462,38 +585,9 @@ def find_stocks_in_price_range(
         raise StockDataError("Harga minimum tidak boleh lebih besar dari harga maksimum.")
 
     candidates = [f"{code}.JK" for code in IDX_STOCK_UNIVERSE if code != "IHSG"]
-    try:
-        batch_df = yf.download(
-            tickers=candidates,
-            period="5d",
-            interval="1d",
-            group_by="ticker",
-            threads=True,
-            progress=False,
-        )
-    except Exception as exc:
-        logger.exception("Gagal mengambil data batch rentang harga")
-        raise StockDataError(f"Gagal memindai harga saham BEI: {exc}") from exc
-
-    if batch_df is None or batch_df.empty:
+    latest_prices = fetch_latest_prices(candidates)
+    if not latest_prices:
         raise StockDataError("Data pasar BEI sementara tidak tersedia.")
-
-    latest_prices: dict[str, float] = {}
-    is_multi = isinstance(batch_df.columns, pd.MultiIndex)
-    for symbol in candidates:
-        try:
-            if is_multi:
-                if symbol not in batch_df.columns.get_level_values(0):
-                    continue
-                close_series = batch_df[symbol]["Close"].dropna()
-            else:
-                close_series = batch_df["Close"].dropna()
-            if not close_series.empty:
-                price = _safe_float(close_series.iloc[-1])
-                if price is not None and price > 0:
-                    latest_prices[symbol] = price
-        except Exception:
-            continue
 
     matched_symbols = filter_tickers_by_price(latest_prices, min_price, max_price)
     total_matched = len(matched_symbols)
@@ -508,5 +602,170 @@ def find_stocks_in_price_range(
         except Exception:
             logger.warning("Gagal menganalisis %s dalam pencarian rentang harga", symbol)
 
+    results = apply_screener_filter(results, filter_mode)
     results.sort(key=lambda item: (item.score, item.confidence_pct), reverse=True)
     return results, total_matched
+
+
+@dataclass(frozen=True)
+class LotPlan:
+    """Position sizing result in IDX lots (1 lot = 100 shares)."""
+
+    symbol: str
+    display_symbol: str
+    entry_price: float
+    stop_loss: float
+    target_price: float
+    modal: float
+    risk_pct: float
+    max_risk_rp: float
+    risk_per_share: float
+    max_lots: int
+    total_shares: int
+    position_value: float
+    potential_profit: float
+    risk_reward_ratio: float
+
+
+def calculate_lot_plan(
+    analysis: StockAnalysis,
+    modal: float,
+    risk_pct: float = 2.0,
+    entry_override: float | None = None,
+) -> LotPlan:
+    """Calculate optimal IDX lot size based on capital, risk %, and Stop Loss."""
+    if modal <= 0:
+        raise StockDataError("Modal harus lebih besar dari 0.")
+    if risk_pct <= 0 or risk_pct > 100:
+        raise StockDataError("Persentase risiko harus antara 0% dan 100%.")
+
+    entry = float(entry_override) if entry_override and entry_override > 0 else analysis.last_price
+    if analysis.symbol.endswith(".JK"):
+        entry = round_idx_tick(entry)
+
+    sl = analysis.stop_loss if analysis.stop_loss < entry else round_idx_tick(entry * 0.95)
+    tp = analysis.target_price if analysis.target_price > entry else round_idx_tick(entry * 1.10)
+
+    risk_per_share = max(1.0, entry - sl)
+    max_risk_rp = modal * (risk_pct / 100.0)
+
+    # Cap by both risk budget and available capital
+    shares_by_risk = int(max_risk_rp // risk_per_share)
+    shares_by_capital = int(modal // entry)
+    max_shares = min(shares_by_risk, shares_by_capital)
+    max_lots = max(0, max_shares // 100)
+    total_shares = max_lots * 100
+
+    position_value = total_shares * entry
+    potential_profit = total_shares * max(0.0, tp - entry)
+    reward_per_share = max(0.0, tp - entry)
+    rr_ratio = reward_per_share / risk_per_share if risk_per_share > 0 else 0.0
+
+    return LotPlan(
+        symbol=analysis.symbol,
+        display_symbol=analysis.display_symbol,
+        entry_price=entry,
+        stop_loss=sl,
+        target_price=tp,
+        modal=modal,
+        risk_pct=risk_pct,
+        max_risk_rp=max_risk_rp,
+        risk_per_share=risk_per_share,
+        max_lots=max_lots,
+        total_shares=total_shares,
+        position_value=position_value,
+        potential_profit=potential_profit,
+        risk_reward_ratio=rr_ratio,
+    )
+
+
+@dataclass(frozen=True)
+class BacktestResult:
+    """Historical backtest summary for MA Cross 9/26 + RSI strategy."""
+
+    symbol: str
+    display_symbol: str
+    period: str
+    total_bars: int
+    total_trades: int
+    winning_trades: int
+    win_rate_pct: float
+    strategy_return_pct: float
+    buy_hold_return_pct: float
+    max_drawdown_pct: float
+
+
+def run_backtest(df: pd.DataFrame, symbol: str, period: str = "2y") -> BacktestResult:
+    """Backtest MA Cross 9/26 + RSI strategy on historical OHLCV DataFrame."""
+    data = compute_indicators(df).dropna(subset=["MA_9", "MA_26", "RSI_14"]).copy()
+    if len(data) < 10:
+        raise StockDataError("Data historis tidak mencukupi untuk backtest.")
+
+    capital = 1.0
+    peak = 1.0
+    max_dd = 0.0
+    in_position = False
+    entry_price = 0.0
+    trades: list[float] = []
+
+    closes = data["Close"].astype(float).tolist()
+    ma9s = data["MA_9"].astype(float).tolist()
+    ma26s = data["MA_26"].astype(float).tolist()
+    rsis = data["RSI_14"].astype(float).tolist()
+
+    for i in range(1, len(closes)):
+        price = closes[i]
+        prev_price = closes[i - 1]
+        ma9, ma26, rsi = ma9s[i], ma26s[i], rsis[i]
+
+        if in_position and prev_price > 0:
+            capital *= price / prev_price
+            peak = max(peak, capital)
+            dd = (peak - capital) / peak * 100.0
+            max_dd = max(max_dd, dd)
+
+        if not in_position and ma9 > ma26 and rsi < 70:
+            in_position = True
+            entry_price = price
+        elif in_position and (ma9 < ma26 or rsi > 80):
+            in_position = False
+            if entry_price > 0:
+                trades.append((price - entry_price) / entry_price * 100.0)
+            entry_price = 0.0
+
+    if in_position and entry_price > 0:
+        trades.append((closes[-1] - entry_price) / entry_price * 100.0)
+
+    total_trades = len(trades)
+    winning_trades = sum(1 for t in trades if t > 0)
+    win_rate = (winning_trades / total_trades * 100.0) if total_trades > 0 else 0.0
+    strategy_ret = (capital - 1.0) * 100.0
+    buy_hold_ret = ((closes[-1] / closes[0]) - 1.0) * 100.0 if closes[0] > 0 else 0.0
+
+    return BacktestResult(
+        symbol=symbol,
+        display_symbol=display_ticker(symbol),
+        period=period,
+        total_bars=len(data),
+        total_trades=total_trades,
+        winning_trades=winning_trades,
+        win_rate_pct=win_rate,
+        strategy_return_pct=strategy_ret,
+        buy_hold_return_pct=buy_hold_ret,
+        max_drawdown_pct=max_dd,
+    )
+
+
+def backtest_stock(raw_ticker: str, period: str = "2y") -> BacktestResult:
+    """Fetch historical IDX data and run MA Cross 9/26 + RSI backtest."""
+    symbol = normalize_idx_ticker(raw_ticker)
+    try:
+        df = yf.Ticker(symbol).history(period=period, interval="1d", auto_adjust=True)
+    except Exception as exc:
+        logger.exception("Gagal mengambil data backtest untuk %s", symbol)
+        raise StockDataError(f"Gagal mengambil data backtest untuk `{symbol}`: {exc}") from exc
+
+    if df is None or df.empty:
+        raise StockDataError(f"Data historis untuk `{symbol}` tidak ditemukan.")
+
+    return run_backtest(df=df, symbol=symbol, period=period)

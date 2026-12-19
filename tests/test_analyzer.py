@@ -8,13 +8,18 @@ import pytest
 
 from src.analyzer import (
     StockDataError,
+    apply_screener_filter,
+    calculate_lot_plan,
     compute_indicators,
     display_ticker,
     evaluate_signal,
     filter_tickers_by_price,
     normalize_idx_ticker,
+    round_idx_tick,
+    run_backtest,
 )
 from src.chart import generate_analysis_chart
+from src.storage import BotStorage
 
 
 def _make_ohlcv(prices: list[float], volumes: list[float] | None = None) -> pd.DataFrame:
@@ -108,3 +113,55 @@ def test_filter_tickers_by_price() -> None:
 
     with pytest.raises(StockDataError):
         filter_tickers_by_price(prices, min_price=300.0, max_price=100.0)
+
+
+def test_round_idx_tick() -> None:
+    assert round_idx_tick(153.4) == 153.0
+    assert round_idx_tick(347.0) == 348.0
+    assert round_idx_tick(1243.0) == 1245.0
+    assert round_idx_tick(3416.0) == 3420.0
+    assert round_idx_tick(9512.0) == 9500.0
+
+
+def test_calculate_lot_plan_and_backtest() -> None:
+    base = [5000.0 - i * 15 for i in range(40)]
+    rally = [base[-1] + i * 45 for i in range(1, 41)]
+    df = _make_ohlcv(base + rally)
+    analysis = evaluate_signal(df, symbol="BBCA.JK")
+
+    assert analysis.mfi_14 is not None
+    assert analysis.obv_trend in {"Akumulasi", "Distribusi"}
+
+    plan = calculate_lot_plan(analysis, modal=50_000_000, risk_pct=2.0)
+    assert plan.max_lots >= 0
+    assert plan.total_shares == plan.max_lots * 100
+    assert plan.position_value <= 50_000_000
+
+    bt = run_backtest(df, symbol="BBCA.JK", period="1y")
+    assert bt.total_bars > 0
+    assert 0.0 <= bt.win_rate_pct <= 100.0
+
+    filtered = apply_screener_filter([analysis], "buy_only")
+    assert len(filtered) == (1 if "BUY" in analysis.recommendation else 0)
+
+
+def test_bot_storage_watchlist_and_alerts() -> None:
+    storage = BotStorage(":memory:")
+    try:
+        assert storage.add_watchlist(123, "BBCA.JK") is True
+        assert storage.add_watchlist(123, "BBCA.JK") is False
+        assert storage.get_watchlist(123) == ["BBCA.JK"]
+        assert storage.remove_watchlist(123, "BBCA.JK") is True
+        assert storage.get_watchlist(123) == []
+
+        alert_id = storage.add_alert(123, 456, "TLKM.JK", 3500.0, "above")
+        assert len(storage.get_user_alerts(123)) == 1
+        storage.mark_alert_triggered(alert_id)
+        assert storage.get_user_alerts(123) == []
+
+        storage.set_daily_channel(999, 888)
+        assert storage.get_daily_channels() == [888]
+        storage.set_daily_channel(999, None)
+        assert storage.get_daily_channels() == []
+    finally:
+        storage.close()
