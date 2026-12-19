@@ -38,8 +38,9 @@ class StockAnalysis:
     macd: float | None
     macd_signal: float | None
     macd_hist: float | None
-    sma_20: float | None
-    sma_50: float | None
+    ma_9: float | None
+    ma_26: float | None
+    ma_cross_status: str
     sma_200: float | None
     bb_upper: float | None
     bb_lower: float | None
@@ -115,9 +116,9 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     low = data["Low"].astype(float)
     volume = data["Volume"].astype(float)
 
-    # Moving Averages
-    data["SMA_20"] = close.rolling(window=20, min_periods=20).mean()
-    data["SMA_50"] = close.rolling(window=50, min_periods=50).mean()
+    # Moving Averages (MA Cross 9 & 26 + SMA 200)
+    data["MA_9"] = close.rolling(window=9, min_periods=9).mean()
+    data["MA_26"] = close.rolling(window=26, min_periods=26).mean()
     data["SMA_200"] = close.rolling(window=200, min_periods=200).mean()
 
     # MACD (12, 26, 9)
@@ -141,9 +142,10 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     data["RSI_14"] = rsi
 
     # Bollinger Bands (20, 2)
+    bb_mid = close.rolling(window=20, min_periods=20).mean()
     bb_std = close.rolling(window=20, min_periods=20).std()
-    data["BB_UPPER"] = data["SMA_20"] + (2.0 * bb_std)
-    data["BB_LOWER"] = data["SMA_20"] - (2.0 * bb_std)
+    data["BB_UPPER"] = bb_mid + (2.0 * bb_std)
+    data["BB_LOWER"] = bb_mid - (2.0 * bb_std)
 
     # ATR (14)
     prev_close = close.shift(1)
@@ -187,8 +189,10 @@ def evaluate_signal(
     prev_macd = _safe_float(prev.get("MACD"))
     prev_macd_signal = _safe_float(prev.get("MACD_SIGNAL"))
 
-    sma_20 = _safe_float(latest.get("SMA_20"))
-    sma_50 = _safe_float(latest.get("SMA_50"))
+    ma_9 = _safe_float(latest.get("MA_9"))
+    ma_26 = _safe_float(latest.get("MA_26"))
+    prev_ma_9 = _safe_float(prev.get("MA_9"))
+    prev_ma_26 = _safe_float(prev.get("MA_26"))
     sma_200 = _safe_float(latest.get("SMA_200"))
     bb_upper = _safe_float(latest.get("BB_UPPER"))
     bb_lower = _safe_float(latest.get("BB_LOWER"))
@@ -205,27 +209,52 @@ def evaluate_signal(
     max_score = 8
     reasons: list[str] = []
 
-    # 1. Trend Analysis (Moving Averages)
-    if sma_20 is not None and sma_50 is not None:
-        if last_price > sma_20 > sma_50:
+    # 1. Trend Analysis (MA Cross 9 & 26)
+    ma_cross_status = "-"
+    if ma_9 is not None and ma_26 is not None:
+        ma_crossed_up = (
+            prev_ma_9 is not None
+            and prev_ma_26 is not None
+            and prev_ma_9 <= prev_ma_26
+            and ma_9 > ma_26
+        )
+        ma_crossed_down = (
+            prev_ma_9 is not None
+            and prev_ma_26 is not None
+            and prev_ma_9 >= prev_ma_26
+            and ma_9 < ma_26
+        )
+        if ma_crossed_up:
             score += 2
-            reasons.append("Bullish trend: Harga di atas SMA20 & SMA50.")
-        elif last_price < sma_20 < sma_50:
+            ma_cross_status = "Golden Cross"
+            reasons.append("MA Cross 9/26 Golden Cross (MA9 memotong ke atas MA26).")
+        elif ma_crossed_down:
             score -= 2
-            reasons.append("Bearish trend: Harga di bawah SMA20 & SMA50.")
-        elif last_price > sma_20:
+            ma_cross_status = "Death Cross"
+            reasons.append("MA Cross 9/26 Death Cross (MA9 memotong ke bawah MA26).")
+        elif last_price > ma_9 > ma_26:
+            score += 2
+            ma_cross_status = "Bullish (MA9 > MA26)"
+            reasons.append("Bullish trend: Harga di atas MA9 & MA26.")
+        elif last_price < ma_9 < ma_26:
+            score -= 2
+            ma_cross_status = "Bearish (MA9 < MA26)"
+            reasons.append("Bearish trend: Harga di bawah MA9 & MA26.")
+        elif ma_9 > ma_26:
             score += 1
-            reasons.append("Jangka pendek positif: Harga di atas SMA20.")
+            ma_cross_status = "Bullish (MA9 > MA26)"
+            reasons.append("MA9 berada di atas MA26 (momentum tren naik).")
         else:
             score -= 1
-            reasons.append("Jangka pendek lemah: Harga di bawah SMA20.")
-    elif sma_20 is not None:
-        if last_price > sma_20:
+            ma_cross_status = "Bearish (MA9 < MA26)"
+            reasons.append("MA9 berada di bawah MA26 (momentum tren turun).")
+    elif ma_9 is not None:
+        if last_price > ma_9:
             score += 1
-            reasons.append("Harga berada di atas SMA20.")
+            reasons.append("Harga berada di atas MA9.")
         else:
             score -= 1
-            reasons.append("Harga berada di bawah SMA20.")
+            reasons.append("Harga berada di bawah MA9.")
 
     if sma_200 is not None:
         if last_price > sma_200:
@@ -347,8 +376,9 @@ def evaluate_signal(
         macd=macd,
         macd_signal=macd_signal,
         macd_hist=macd_hist,
-        sma_20=sma_20,
-        sma_50=sma_50,
+        ma_9=ma_9,
+        ma_26=ma_26,
+        ma_cross_status=ma_cross_status,
         sma_200=sma_200,
         bb_upper=bb_upper,
         bb_lower=bb_lower,

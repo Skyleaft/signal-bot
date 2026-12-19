@@ -66,6 +66,10 @@ def test_bullish_uptrend_recommends_buy() -> None:
 
     result = evaluate_signal(df, symbol="BBCA.JK", info={"shortName": "Bank Central Asia Tbk"})
     assert result.display_symbol == "BBCA"
+    assert result.ma_9 is not None
+    assert result.ma_26 is not None
+    assert result.ma_9 > result.ma_26
+    assert "Bullish" in result.ma_cross_status or "Golden Cross" in result.ma_cross_status
     assert result.recommendation in {"BUY", "STRONG BUY"}
     assert result.score >= 2
     assert result.target_price > result.last_price

@@ -43,10 +43,10 @@ def generate_analysis_chart(analysis: StockAnalysis) -> io.BytesIO | None:
 
     # Price & Moving Averages
     ax_price.plot(dates, plot_df["Close"], color="#60a5fa", linewidth=1.8, label="Close")
-    if "SMA_20" in plot_df and plot_df["SMA_20"].notna().any():
-        ax_price.plot(dates, plot_df["SMA_20"], color="#facc15", linewidth=1.1, label="SMA 20")
-    if "SMA_50" in plot_df and plot_df["SMA_50"].notna().any():
-        ax_price.plot(dates, plot_df["SMA_50"], color="#f97316", linewidth=1.1, label="SMA 50")
+    if "MA_9" in plot_df and plot_df["MA_9"].notna().any():
+        ax_price.plot(dates, plot_df["MA_9"], color="#facc15", linewidth=1.2, label="MA 9")
+    if "MA_26" in plot_df and plot_df["MA_26"].notna().any():
+        ax_price.plot(dates, plot_df["MA_26"], color="#f97316", linewidth=1.2, label="MA 26")
 
     if (
         "BB_UPPER" in plot_df

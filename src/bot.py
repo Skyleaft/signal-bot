@@ -79,14 +79,14 @@ def build_analysis_embed(analysis: StockAnalysis) -> discord.Embed:
     )
 
     rsi_text = f"{analysis.rsi_14:.1f}" if analysis.rsi_14 is not None else "-"
-    sma20_text = _fmt_price(analysis.sma_20, analysis.currency)
-    sma50_text = _fmt_price(analysis.sma_50, analysis.currency)
+    ma9_text = _fmt_price(analysis.ma_9, analysis.currency)
+    ma26_text = _fmt_price(analysis.ma_26, analysis.currency)
     embed.add_field(
         name="Indikator Teknikal",
         value=(
             f"**RSI (14):** {rsi_text}\n"
-            f"**SMA 20:** {sma20_text}\n"
-            f"**SMA 50:** {sma50_text}"
+            f"**MA 9 / MA 26:** {ma9_text} / {ma26_text}\n"
+            f"**MA Cross:** {analysis.ma_cross_status}"
         ),
         inline=True,
     )
