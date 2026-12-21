@@ -37,6 +37,7 @@ from src.beginner import (
     fetch_stock_news,
     lookup_glossary,
 )
+from src.branding import apply_stock_branding, score_bar, signal_strength_bar
 from src.chart import generate_analysis_chart
 from src.config import DISCLAIMER_TEXT, IDX_CATEGORIES, IDX_STOCK_UNIVERSE, Settings
 from src.sources import (
@@ -98,11 +99,13 @@ def build_analysis_embed(
         description=(
             f"**Rekomendasi:** `{analysis.recommendation}` "
             f"(Skor: `{analysis.score:+d}/{analysis.max_score}` | Keyakinan: `{analysis.confidence_pct}%`)\n"
+            f"**Kekuatan Sinyal:** {signal_strength_bar(analysis.score, analysis.max_score)}\n"
             f"**Sektor:** {analysis.sector}\n\n"
             f"💡 **Ringkasan Pemula:** {build_plain_summary(analysis)}"
         ),
         color=color,
     )
+    apply_stock_branding(embed, analysis.display_symbol, author_label=f"Analisis Teknikal • {analysis.display_symbol}")
 
     embed.add_field(
         name="Harga & Pergerakan",
@@ -215,9 +218,14 @@ def build_bsjp_embed(
     )
 
     top = candidates[0]
+    apply_stock_branding(
+        embed,
+        top.display_symbol,
+        author_label=f"BSJP Screener • Top: {top.display_symbol}",
+    )
     if top.signals:
         embed.add_field(
-            name=f"⭐ Alasan Kandidat Teratas ({top.display_symbol})",
+            name=f"⭐ Alasan Kandidat Teratas ({top.display_symbol}) {score_bar(top.bsjp_score, top.max_bsjp_score, length=5)}",
             value="\n".join(f"• {s}" for s in top.signals[:5]),
             inline=False,
         )
@@ -484,6 +492,7 @@ class SimulasiGroup(app_commands.Group):
                 ),
                 color=discord.Color.green(),
             )
+            apply_stock_branding(embed, code, author_label=f"Paper Trading • {code}")
             embed.set_footer(text="Mode Simulasi (Paper Trading) — bukan transaksi uang asli.")
             await interaction.followup.send(embed=embed)
         except (StockDataError, ValueError) as exc:
@@ -532,6 +541,7 @@ class SimulasiGroup(app_commands.Group):
                 ),
                 color=color,
             )
+            apply_stock_branding(embed, code, author_label=f"Paper Trading • {code}")
             embed.set_footer(text="Mode Simulasi (Paper Trading) — bukan transaksi uang asli.")
             await interaction.followup.send(embed=embed)
         except (StockDataError, ValueError) as exc:
@@ -1100,6 +1110,7 @@ def create_bot(settings: Settings) -> IDXStockBot:
             summary_embed.set_footer(text=DISCLAIMER_TEXT)
 
             top_pick = results[0]
+            apply_stock_branding(summary_embed, top_pick.display_symbol, author_label=f"Pencarian Harga • Top: {top_pick.display_symbol}")
             top_embed = build_analysis_embed(top_pick)
             top_embed.title = f"⭐ Kandidat Teratas: {top_embed.title}"
 
@@ -1147,6 +1158,7 @@ def create_bot(settings: Settings) -> IDXStockBot:
                 title=f"🧮 Kalkulator Lot BEI — {plan.display_symbol}",
                 color=discord.Color.teal(),
             )
+            apply_stock_branding(embed, plan.display_symbol, author_label=f"Manajemen Risiko • {plan.display_symbol}")
             embed.add_field(
                 name="Parameter Risiko",
                 value=(
@@ -1195,6 +1207,7 @@ def create_bot(settings: Settings) -> IDXStockBot:
                 description=f"Diuji pada `{res.total_bars}` hari perdagangan terakhir.",
                 color=color,
             )
+            apply_stock_branding(embed, res.display_symbol, author_label=f"Backtest • {res.display_symbol}")
             embed.add_field(
                 name="Statistik Performa",
                 value=(
@@ -1338,11 +1351,13 @@ def create_bot(settings: Settings) -> IDXStockBot:
                 title=f"{badge} Checklist Aman: {report.display_symbol} — {report.rating}",
                 description=(
                     f"**{report.company_name}** | Harga: {_fmt_price(report.last_price)}\n"
-                    f"**Lolos Cek:** `{report.passed_count}/{report.total_checks}`\n\n"
+                    f"**Lolos Cek:** `{report.passed_count}/{report.total_checks}` "
+                    f"{score_bar(report.passed_count, report.total_checks, length=6, positive=report.rating != 'BERISIKO')}\n\n"
                     + "\n".join(lines)
                 ),
                 color=color,
             )
+            apply_stock_branding(embed, report.display_symbol, author_label=f"Checklist Pemula • {report.display_symbol}")
             if tv is not None:
                 embed.add_field(
                     name="Validasi Silang TradingView (1D)",
@@ -1507,6 +1522,7 @@ def create_bot(settings: Settings) -> IDXStockBot:
                 ),
                 color=discord.Color.gold(),
             )
+            apply_stock_branding(embed, info.display_symbol, author_label=f"Dividen • {info.display_symbol}")
             embed.add_field(name="Riwayat Pembagian Terakhir", value=history_lines, inline=False)
             embed.set_footer(
                 text="⚠️ Waspadai dividend trap: harga saham sering turun setelah ex-date. " + DISCLAIMER_TEXT
@@ -1577,6 +1593,7 @@ def create_bot(settings: Settings) -> IDXStockBot:
                     ),
                     color=color,
                 )
+                apply_stock_branding(embed, code, author_label=f"Berita & Sentimen • {code}")
                 embed.set_footer(
                     text="Sumber: RSS Berita Indonesia (Google News ID) • Sentimen berbasis kata kunci otomatis."
                 )
@@ -1601,6 +1618,7 @@ def create_bot(settings: Settings) -> IDXStockBot:
                 description="\n\n".join(lines),
                 color=discord.Color.blurple(),
             )
+            apply_stock_branding(embed, code, author_label=f"Berita Emiten • {code}")
             embed.set_footer(text="Sumber: Yahoo Finance. Selalu verifikasi berita dari sumber resmi.")
             await interaction.followup.send(embed=embed)
         except StockDataError as exc:
