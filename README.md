@@ -13,7 +13,7 @@ Bot Discord untuk analisis teknikal & ringkasan fundamental saham Indonesia (BEI
 - **`/kalkulator_lot <modal> <risiko_persen> <kode_saham> [harga_beli]`** — Hitung jumlah lot maksimal BEI (1 lot = 100 lembar) sesuai batas risiko, Stop Loss, dan fraksi harga resmi BEI.
 - **`/kalkulator_fee <harga_beli> <harga_jual> <lot> [fee_beli] [fee_jual]`** — Hitung fee broker, profit/loss bersih, dan harga impas (BEP) sesuai fraksi harga BEI.
 - **`/avg_down <lot_lama> <avg_lama> <lot_tambah> <harga_tambah>`** — Simulasi harga rata-rata baru & BEP setelah *average down / up*.
-- **`/simulasi beli|jual|portofolio|riwayat|reset`** — *Paper trading* saham BEI dengan modal virtual (default Rp 100 juta) tersimpan di SQLite lengkap dengan simulasi fee broker.
+- **`/simulasi beli|jual|limit_beli|limit_jual|order|batal|portofolio|ringkasan|riwayat|reset`** — *Paper trading* saham BEI dengan modal virtual (default Rp 100 juta) tersimpan di SQLite, mendukung **limit order otomatis mengikuti harga pasar asli**, simulasi fee broker, dan **ringkasan akhir pasar (EOD) otomatis setiap 16:15 WIB**.
 - **`/jurnal catat|daftar|statistik|hapus`** — Jurnal trading pribadi untuk mencatat entry/exit/alasan serta evaluasi win rate & rata-rata P&L bersih.
 - **`/kamus <istilah>`** — Kamus istilah saham BEI & indikator teknikal (ARA/ARB, BSJP, RSI, OBV, *dividend trap*, dll.) dengan bahasa sederhana dan **autocomplete**.
 - **`/dividen <kode_saham>`** — Cek *dividend yield*, *payout ratio*, *ex-dividend date*, dan riwayat pembagian dividen terakhir.

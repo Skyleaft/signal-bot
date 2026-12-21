@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+import time
 from datetime import datetime
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -247,6 +248,112 @@ def build_bsjp_embed(
     return embed
 
 
+def build_paper_eod_embed(
+    storage: BotStorage,
+    user_id: int,
+    display_name: str,
+    latest_prices: dict[str, float],
+    date_str: str,
+    title_prefix: str = "📊 Ringkasan Akhir Pasar (Simulasi)",
+    save_snapshot: bool = False,
+) -> discord.Embed:
+    """Build an end-of-day paper trading summary embed with daily & total P&L."""
+    pf = storage.get_paper_portfolio(user_id)
+    total_market_val = 0.0
+    pos_lines: list[str] = []
+
+    for pos in pf.positions:
+        cur_price = latest_prices.get(pos.symbol, pos.avg_price)
+        market_val = pos.lots * 100 * cur_price
+        cost_val = pos.lots * 100 * pos.avg_price
+        pnl_rp = market_val - cost_val
+        pnl_pct = (pnl_rp / cost_val * 100.0) if cost_val > 0 else 0.0
+        total_market_val += market_val
+        icon = "🟢" if pnl_rp >= 0 else "🔴"
+        pos_lines.append(
+            f"{icon} **{display_ticker(pos.symbol)}** `{pos.lots:,} lot` | "
+            f"Avg {_fmt_price(pos.avg_price)} → {_fmt_price(cur_price)} | "
+            f"`Rp {pnl_rp:+,.0f}` (`{pnl_pct:+.2f}%`)"
+        )
+
+    equity = pf.cash + total_market_val
+    total_pnl_rp = equity - pf.initial_cash
+    total_pnl_pct = (total_pnl_rp / pf.initial_cash * 100.0) if pf.initial_cash > 0 else 0.0
+
+    prev_snap = storage.get_previous_snapshot(user_id, date_str)
+    if prev_snap is not None and prev_snap.equity > 0:
+        daily_pnl_rp = equity - prev_snap.equity
+        daily_pnl_pct = (daily_pnl_rp / prev_snap.equity) * 100.0
+        daily_line = f"`Rp {daily_pnl_rp:+,.0f}` (`{daily_pnl_pct:+.2f}%` vs {prev_snap.date_str})"
+    else:
+        daily_line = f"`Rp {total_pnl_rp:+,.0f}` (`{total_pnl_pct:+.2f}%` — hari pertama snapshot)"
+
+    if save_snapshot:
+        storage.save_daily_snapshot(user_id, date_str, equity, pf.cash, total_market_val)
+
+    open_orders = storage.get_user_orders(user_id, status="OPEN", limit=10)
+    filled_today = [
+        o
+        for o in storage.get_user_orders(user_id, status="FILLED", limit=20)
+        if o.filled_at and o.filled_at.startswith(date_str)
+    ]
+
+    color = discord.Color.green() if total_pnl_rp >= 0 else discord.Color.red()
+    embed = discord.Embed(
+        title=f"{title_prefix} — {display_name}",
+        description=(
+            f"**Tanggal:** `{date_str}`\n"
+            f"**Total Ekuitas:** **Rp {equity:,.0f}**\n"
+            f"**P&L Hari Ini:** {daily_line}\n"
+            f"**P&L Total (vs modal):** `Rp {total_pnl_rp:+,.0f}` (`{total_pnl_pct:+.2f}%`)\n"
+            f"**Kas:** Rp {pf.cash:,.0f} | **Nilai Saham:** Rp {total_market_val:,.0f}"
+        ),
+        color=color,
+    )
+    if pf.positions:
+        top_sym = pf.positions[0].symbol
+        apply_stock_branding(embed, top_sym, author_label=f"Simulasi EOD • {display_name}")
+
+    embed.add_field(
+        name=f"Posisi Terbuka ({len(pf.positions)})",
+        value="\n".join(pos_lines) if pos_lines else "Tidak ada posisi terbuka (100% kas).",
+        inline=False,
+    )
+    if filled_today:
+        filled_lines = [
+            f"• **#{o.id} {o.side} {display_ticker(o.symbol)}** `{o.lots:,} lot` @ {_fmt_price(o.filled_price or o.limit_price)}"
+            for o in filled_today[:5]
+        ]
+        embed.add_field(name=f"Limit Order Terisi Hari Ini ({len(filled_today)})", value="\n".join(filled_lines), inline=False)
+    if open_orders:
+        open_lines = [
+            f"• **#{o.id} {o.side} {display_ticker(o.symbol)}** `{o.lots:,} lot` @ {_fmt_price(o.limit_price)}"
+            for o in open_orders[:5]
+        ]
+        embed.add_field(name=f"Limit Order Masih OPEN ({len(open_orders)})", value="\n".join(open_lines), inline=False)
+
+    embed.set_footer(text="Mode Simulasi mengikuti harga pasar asli BEI (bukan uang asli).")
+    return embed
+
+
+def is_idx_market_hours(now: datetime | None = None) -> bool:
+    """Return True during IDX (BEI) trading hours in WIB with a small buffer."""
+    current = (now or datetime.now(JAKARTA_TZ)).astimezone(JAKARTA_TZ)
+    weekday = current.weekday()
+    if weekday >= 5:  # Saturday / Sunday
+        return False
+
+    minute_of_day = current.hour * 60 + current.minute
+    if weekday == 4:  # Friday: 09:00-11:30 & 14:00-16:15 WIB (+5m buffer)
+        return (8 * 60 + 55 <= minute_of_day <= 11 * 60 + 35) or (
+            13 * 60 + 55 <= minute_of_day <= 16 * 60 + 20
+        )
+    # Mon-Thu: 09:00-12:00 & 13:30-16:15 WIB (+5m buffer)
+    return (8 * 60 + 55 <= minute_of_day <= 12 * 60 + 5) or (
+        13 * 60 + 25 <= minute_of_day <= 16 * 60 + 20
+    )
+
+
 class IDXStockBot(commands.Bot):
     """Discord bot with slash commands and background alerts for Indonesian stocks."""
 
@@ -256,6 +363,33 @@ class IDXStockBot(commands.Bot):
         self.settings = settings
         self.storage = BotStorage(settings.db_path)
         self._last_daily_slot: str | None = None
+        self._price_cache: dict[str, tuple[float, float]] = {}  # symbol -> (price, monotonic_ts)
+
+    async def _fetch_prices_cached(
+        self,
+        symbols: list[str],
+        ttl_seconds: float = 90.0,
+    ) -> dict[str, float]:
+        """Fetch latest prices with a short in-memory TTL cache shared across loops."""
+        now_ts = time.monotonic()
+        result: dict[str, float] = {}
+        missing: list[str] = []
+
+        for sym in dict.fromkeys(symbols):
+            cached = self._price_cache.get(sym)
+            if cached is not None and (now_ts - cached[1]) < ttl_seconds:
+                result[sym] = cached[0]
+            else:
+                missing.append(sym)
+
+        if missing:
+            fetched = await asyncio.to_thread(fetch_latest_prices, missing)
+            fetched_ts = time.monotonic()
+            for sym, price in fetched.items():
+                self._price_cache[sym] = (price, fetched_ts)
+                result[sym] = price
+
+        return result
 
     async def setup_hook(self) -> None:
         if self.settings.guild_id:
@@ -268,10 +402,12 @@ class IDXStockBot(commands.Bot):
             logger.info("Slash commands synced globally")
 
         self.alert_checker_loop.start()
+        self.paper_order_checker_loop.start()
         self.daily_summary_loop.start()
 
     async def close(self) -> None:
         self.alert_checker_loop.cancel()
+        self.paper_order_checker_loop.cancel()
         self.daily_summary_loop.cancel()
         self.storage.close()
         await super().close()
@@ -281,14 +417,16 @@ class IDXStockBot(commands.Bot):
 
     @tasks.loop(minutes=5)
     async def alert_checker_loop(self) -> None:
-        """Periodically check active price alerts and notify users."""
+        """Periodically check active price alerts during IDX market hours."""
+        if not is_idx_market_hours():
+            return
         alerts = self.storage.get_active_alerts()
         if not alerts:
             return
 
         symbols = sorted({a.symbol for a in alerts})
         try:
-            prices = await asyncio.to_thread(fetch_latest_prices, symbols)
+            prices = await self._fetch_prices_cached(symbols)
         except Exception:
             logger.warning("Gagal memeriksa harga untuk alert loop.")
             return
@@ -317,6 +455,63 @@ class IDXStockBot(commands.Bot):
 
     @alert_checker_loop.before_loop
     async def before_alert_checker(self) -> None:
+        await self.wait_until_ready()
+
+    @tasks.loop(minutes=5)
+    async def paper_order_checker_loop(self) -> None:
+        """Periodically match OPEN paper trading limit orders during IDX market hours."""
+        if not is_idx_market_hours():
+            return
+        open_orders = self.storage.get_open_orders()
+        if not open_orders:
+            return
+
+        symbols = sorted({o.symbol for o in open_orders})
+        try:
+            prices = await self._fetch_prices_cached(symbols)
+        except Exception:
+            logger.warning("Gagal memeriksa harga pasar untuk paper limit order loop.")
+            return
+
+        if not prices:
+            return
+
+        outcomes = await asyncio.to_thread(self.storage.match_limit_orders, prices)
+        for order, tx, err in outcomes:
+            channel = self.get_channel(order.channel_id)
+            if not isinstance(channel, discord.abc.Messageable):
+                continue
+            code = display_ticker(order.symbol)
+            if tx is not None:
+                badge = "🟢" if order.side == "BUY" else "🔴"
+                pnl_txt = f"\n**P&L Realisasi:** `Rp {tx.realized_pnl:+,.0f}`" if tx.realized_pnl is not None else ""
+                embed = discord.Embed(
+                    title=f"{badge} Limit Order #{order.id} TERISI — {order.side} {code}",
+                    description=(
+                        f"<@{order.user_id}>\n"
+                        f"**Jumlah:** `{tx.lots:,} lot` ({tx.lots * 100:,} lembar)\n"
+                        f"**Harga Limit:** {_fmt_price(order.limit_price)}\n"
+                        f"**Harga Eksekusi:** **{_fmt_price(tx.price)}**\n"
+                        f"**Fee Broker:** Rp {tx.fee:,.0f}{pnl_txt}"
+                    ),
+                    color=discord.Color.green() if order.side == "BUY" or (tx.realized_pnl or 0) >= 0 else discord.Color.red(),
+                )
+                apply_stock_branding(embed, code, author_label=f"Simulasi Limit Order • {code}")
+                embed.set_footer(text="Dieksekusi otomatis mengikuti harga pasar asli BEI.")
+                try:
+                    await channel.send(content=f"<@{order.user_id}>", embed=embed)
+                except Exception:
+                    logger.warning("Gagal mengirim notifikasi limit order #%s", order.id)
+            elif err:
+                try:
+                    await channel.send(
+                        f"⚠️ <@{order.user_id}> **Limit Order #{order.id} ({order.side} {code}) dibatalkan otomatis:** {err}"
+                    )
+                except Exception:
+                    logger.warning("Gagal mengirim notifikasi pembatalan order #%s", order.id)
+
+    @paper_order_checker_loop.before_loop
+    async def before_paper_order_checker(self) -> None:
         await self.wait_until_ready()
 
     @tasks.loop(minutes=1)
@@ -409,6 +604,51 @@ class IDXStockBot(commands.Bot):
                 except Exception:
                     logger.warning("Gagal mengirim ringkasan harian ke channel %s", ch_id)
 
+        # End-of-Day Paper Trading Summary at 16:15 WIB
+        if hhmm == "16:15":
+            today_str = now.strftime("%Y-%m-%d")
+            accounts = self.storage.get_active_paper_accounts()
+            if accounts:
+                # Match any remaining open limit orders against closing prices first
+                open_orders = self.storage.get_open_orders()
+                all_syms: set[str] = {o.symbol for o in open_orders}
+                for uid, _ in accounts:
+                    pf = self.storage.get_paper_portfolio(uid)
+                    all_syms.update(p.symbol for p in pf.positions)
+
+                latest_prices: dict[str, float] = {}
+                if all_syms:
+                    try:
+                        latest_prices = await asyncio.to_thread(fetch_latest_prices, sorted(all_syms))
+                    except Exception:
+                        logger.warning("Gagal mengambil harga penutupan untuk EOD simulasi.")
+
+                if open_orders and latest_prices:
+                    self.storage.match_limit_orders(latest_prices)
+
+                for uid, notify_ch in accounts:
+                    target_ch_id = notify_ch or (channels[0] if channels else None)
+                    if target_ch_id is None:
+                        continue
+                    target_ch = self.get_channel(target_ch_id)
+                    if not isinstance(target_ch, discord.abc.Messageable):
+                        continue
+                    try:
+                        user_obj = self.get_user(uid)
+                        label = user_obj.display_name if user_obj is not None else f"Trader {uid}"
+                        eod_embed = build_paper_eod_embed(
+                            storage=self.storage,
+                            user_id=uid,
+                            display_name=label,
+                            latest_prices=latest_prices,
+                            date_str=today_str,
+                            title_prefix="🌙 Ringkasan Akhir Pasar (16:15 WIB)",
+                            save_snapshot=True,
+                        )
+                        await target_ch.send(content=f"<@{uid}>", embed=eod_embed)
+                    except Exception:
+                        logger.warning("Gagal mengirim ringkasan EOD simulasi untuk user %s", uid)
+
     @daily_summary_loop.before_loop
     async def before_daily_summary(self) -> None:
         await self.wait_until_ready()
@@ -479,6 +719,7 @@ class SimulasiGroup(app_commands.Group):
                     return
 
             tx = self.storage.paper_buy(interaction.user.id, symbol, int(lot), exec_price)
+            self.storage.set_paper_notify_channel(interaction.user.id, interaction.channel_id)
             pf = self.storage.get_paper_portfolio(interaction.user.id)
             code = display_ticker(symbol)
             embed = discord.Embed(
@@ -525,6 +766,7 @@ class SimulasiGroup(app_commands.Group):
                     return
 
             tx = self.storage.paper_sell(interaction.user.id, symbol, int(lot), exec_price)
+            self.storage.set_paper_notify_channel(interaction.user.id, interaction.channel_id)
             pf = self.storage.get_paper_portfolio(interaction.user.id)
             pnl = tx.realized_pnl or 0.0
             code = display_ticker(symbol)
@@ -596,6 +838,209 @@ class SimulasiGroup(app_commands.Group):
             inline=False,
         )
         embed.set_footer(text="Mode Simulasi (Paper Trading) — gunakan /simulasi reset untuk mengulang modal.")
+        await interaction.followup.send(embed=embed)
+
+    @app_commands.command(
+        name="limit_beli",
+        description="Pasang limit order beli otomatis (tereksekusi saat harga asli <= harga limit)",
+    )
+    @app_commands.describe(
+        kode_saham="Kode saham BEI (contoh: BBCA)",
+        lot="Jumlah lot yang ingin dibeli",
+        harga_limit="Target harga beli maksimum (Rp)",
+    )
+    @app_commands.autocomplete(kode_saham=ticker_autocomplete)
+    async def limit_beli(
+        self,
+        interaction: discord.Interaction,
+        kode_saham: str,
+        lot: app_commands.Range[int, 1, 100000],
+        harga_limit: app_commands.Range[int, 1, 1000000],
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+        try:
+            symbol = normalize_idx_ticker(kode_saham)
+            prices = await asyncio.to_thread(fetch_latest_prices, [symbol])
+            cur_price = prices.get(symbol)
+            channel_id = interaction.channel_id or 0
+            order = self.storage.place_limit_order(
+                user_id=interaction.user.id,
+                channel_id=channel_id,
+                symbol=symbol,
+                side="BUY",
+                lots=int(lot),
+                limit_price=float(harga_limit),
+            )
+            code = display_ticker(symbol)
+            cur_txt = _fmt_price(cur_price) if cur_price else "-"
+
+            # Instant fill check if current real price already meets limit
+            if cur_price is not None and cur_price <= order.limit_price:
+                outcomes = self.storage.match_limit_orders({symbol: cur_price})
+                if outcomes and outcomes[0][1] is not None:
+                    tx = outcomes[0][1]
+                    embed = discord.Embed(
+                        title=f"🟢 Limit Order #{order.id} Langsung Terisi — BUY {code}",
+                        description=(
+                            f"Harga pasar ({cur_txt}) sudah ≤ limit ({_fmt_price(order.limit_price)}).\n"
+                            f"**Jumlah:** `{tx.lots:,} lot` @ **{_fmt_price(tx.price)}**\n"
+                            f"**Fee Beli (0,15%):** Rp {tx.fee:,.0f} | **Total:** Rp {tx.total:,.0f}"
+                        ),
+                        color=discord.Color.green(),
+                    )
+                    apply_stock_branding(embed, code, author_label=f"Simulasi Limit Order • {code}")
+                    await interaction.followup.send(embed=embed)
+                    return
+
+            embed = discord.Embed(
+                title=f"⏳ Limit Order #{order.id} Aktif — BUY {code}",
+                description=(
+                    f"**Jumlah:** `{order.lots:,} lot` ({order.lots * 100:,} lembar)\n"
+                    f"**Harga Limit:** **{_fmt_price(order.limit_price)}** (Harga pasar: {cur_txt})\n"
+                    f"Order akan tereksekusi otomatis saat harga pasar asli **≤ {_fmt_price(order.limit_price)}**."
+                ),
+                color=discord.Color.gold(),
+            )
+            apply_stock_branding(embed, code, author_label=f"Simulasi Limit Order • {code}")
+            embed.set_footer(text="Dicek otomatis tiap 5 menit • Gunakan /simulasi batal untuk membatalkan.")
+            await interaction.followup.send(embed=embed)
+        except (StockDataError, ValueError) as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+
+    @app_commands.command(
+        name="limit_jual",
+        description="Pasang limit order jual otomatis (tereksekusi saat harga asli >= harga limit)",
+    )
+    @app_commands.describe(
+        kode_saham="Kode saham BEI (contoh: BBCA)",
+        lot="Jumlah lot yang ingin dijual",
+        harga_limit="Target harga jual minimum (Rp)",
+    )
+    @app_commands.autocomplete(kode_saham=ticker_autocomplete)
+    async def limit_jual(
+        self,
+        interaction: discord.Interaction,
+        kode_saham: str,
+        lot: app_commands.Range[int, 1, 100000],
+        harga_limit: app_commands.Range[int, 1, 1000000],
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+        try:
+            symbol = normalize_idx_ticker(kode_saham)
+            prices = await asyncio.to_thread(fetch_latest_prices, [symbol])
+            cur_price = prices.get(symbol)
+            channel_id = interaction.channel_id or 0
+            order = self.storage.place_limit_order(
+                user_id=interaction.user.id,
+                channel_id=channel_id,
+                symbol=symbol,
+                side="SELL",
+                lots=int(lot),
+                limit_price=float(harga_limit),
+            )
+            code = display_ticker(symbol)
+            cur_txt = _fmt_price(cur_price) if cur_price else "-"
+
+            if cur_price is not None and cur_price >= order.limit_price:
+                outcomes = self.storage.match_limit_orders({symbol: cur_price})
+                if outcomes and outcomes[0][1] is not None:
+                    tx = outcomes[0][1]
+                    pnl = tx.realized_pnl or 0.0
+                    embed = discord.Embed(
+                        title=f"🔴 Limit Order #{order.id} Langsung Terisi — SELL {code}",
+                        description=(
+                            f"Harga pasar ({cur_txt}) sudah ≥ limit ({_fmt_price(order.limit_price)}).\n"
+                            f"**Jumlah:** `{tx.lots:,} lot` @ **{_fmt_price(tx.price)}**\n"
+                            f"**Fee Jual (0,25%):** Rp {tx.fee:,.0f} | **P&L:** `Rp {pnl:+,.0f}`"
+                        ),
+                        color=discord.Color.green() if pnl >= 0 else discord.Color.red(),
+                    )
+                    apply_stock_branding(embed, code, author_label=f"Simulasi Limit Order • {code}")
+                    await interaction.followup.send(embed=embed)
+                    return
+
+            embed = discord.Embed(
+                title=f"⏳ Limit Order #{order.id} Aktif — SELL {code}",
+                description=(
+                    f"**Jumlah:** `{order.lots:,} lot` ({order.lots * 100:,} lembar)\n"
+                    f"**Harga Limit:** **{_fmt_price(order.limit_price)}** (Harga pasar: {cur_txt})\n"
+                    f"Order akan tereksekusi otomatis saat harga pasar asli **≥ {_fmt_price(order.limit_price)}**."
+                ),
+                color=discord.Color.gold(),
+            )
+            apply_stock_branding(embed, code, author_label=f"Simulasi Limit Order • {code}")
+            embed.set_footer(text="Dicek otomatis tiap 5 menit • Gunakan /simulasi batal untuk membatalkan.")
+            await interaction.followup.send(embed=embed)
+        except (StockDataError, ValueError) as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+
+    @app_commands.command(name="order", description="Lihat daftar limit order simulasi Anda")
+    @app_commands.describe(status="Filter status order: OPEN, FILLED, CANCELLED, atau SEMUA")
+    async def order(
+        self,
+        interaction: discord.Interaction,
+        status: Literal["OPEN", "FILLED", "CANCELLED", "SEMUA"] = "OPEN",
+    ) -> None:
+        query_status = None if status == "SEMUA" else status
+        orders = self.storage.get_user_orders(interaction.user.id, status=query_status, limit=15)
+        if not orders:
+            await interaction.response.send_message(
+                f"ℹ️ Tidak ada limit order dengan status `{status}`.", ephemeral=True
+            )
+            return
+
+        lines: list[str] = []
+        for o in orders:
+            icon = "⏳" if o.status == "OPEN" else ("✅" if o.status == "FILLED" else "🚫")
+            fill_txt = f" → filled @ {_fmt_price(o.filled_price)}" if o.filled_price is not None else ""
+            lines.append(
+                f"{icon} **#{o.id} {o.side} {display_ticker(o.symbol)}** "
+                f"`{o.lots:,} lot` @ {_fmt_price(o.limit_price)}{fill_txt} (`{o.status}`)"
+            )
+        embed = discord.Embed(
+            title=f"📋 Limit Order Simulasi ({status}) — {interaction.user.display_name}",
+            description="\n".join(lines),
+            color=discord.Color.blurple(),
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(name="batal", description="Batalkan limit order simulasi yang masih OPEN")
+    @app_commands.describe(order_id="ID order yang ingin dibatalkan (lihat di /simulasi order)")
+    async def batal(self, interaction: discord.Interaction, order_id: int) -> None:
+        cancelled = self.storage.cancel_limit_order(order_id, interaction.user.id)
+        if cancelled:
+            await interaction.response.send_message(f"🚫 Limit order **#{order_id}** berhasil dibatalkan.", ephemeral=True)
+        else:
+            await interaction.response.send_message(
+                f"⚠️ Limit order **#{order_id}** tidak ditemukan atau sudah tidak berstatus `OPEN`.", ephemeral=True
+            )
+
+    @app_commands.command(
+        name="ringkasan",
+        description="Lihat ringkasan akhir pasar (EOD) portofolio simulasi Anda sekarang",
+    )
+    async def ringkasan(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True)
+        self.storage.set_paper_notify_channel(interaction.user.id, interaction.channel_id)
+        pf = self.storage.get_paper_portfolio(interaction.user.id)
+        symbols = [p.symbol for p in pf.positions]
+        latest_prices: dict[str, float] = {}
+        if symbols:
+            try:
+                latest_prices = await asyncio.to_thread(fetch_latest_prices, symbols)
+            except Exception:
+                latest_prices = {}
+
+        date_str = datetime.now(JAKARTA_TZ).strftime("%Y-%m-%d")
+        embed = build_paper_eod_embed(
+            storage=self.storage,
+            user_id=interaction.user.id,
+            display_name=interaction.user.display_name,
+            latest_prices=latest_prices,
+            date_str=date_str,
+            title_prefix="📊 Ringkasan Akhir Pasar (Simulasi)",
+            save_snapshot=False,
+        )
         await interaction.followup.send(embed=embed)
 
     @app_commands.command(name="riwayat", description="Lihat riwayat transaksi simulasi terakhir Anda")
@@ -1661,7 +2106,7 @@ def create_bot(settings: Settings) -> IDXStockBot:
         embed.add_field(
             name="Simulasi, Jurnal & Notifikasi",
             value=(
-                "• `/simulasi beli|jual|portofolio|riwayat|reset` — Paper trading modal virtual\n"
+                "• `/simulasi beli|jual|limit_beli|limit_jual|order|batal|portofolio|ringkasan|riwayat|reset` — Paper trading + limit order otomatis & ringkasan EOD 16:15 WIB\n"
                 "• `/jurnal catat|daftar|statistik|hapus` — Jurnal & evaluasi win rate trading\n"
                 "• `/watchlist tambah|hapus|cek` — Kelola daftar pantauan saham Anda\n"
                 "• `/alert_tambah|alert_daftar|alert_hapus` — Notifikasi harga otomatis\n"
