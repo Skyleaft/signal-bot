@@ -235,3 +235,20 @@ def test_is_idx_market_hours() -> None:
     assert is_idx_market_hours(datetime(2026, 12, 25, 14, 15, tzinfo=wib)) is True
     # Saturday -> closed
     assert is_idx_market_hours(datetime(2026, 12, 26, 10, 0, tzinfo=wib)) is False
+
+
+def test_calculate_lots_from_modal_and_sell_pct() -> None:
+    from src.storage import calculate_lots_from_modal, calculate_sell_lots_from_pct
+
+    # Rp 500.000 @ Rp 1.000 -> cost per lot = 100.150 -> 4 lots (400.600)
+    assert calculate_lots_from_modal(500_000, 1000) == 4
+    # Exact boundary below 1 lot -> 0
+    assert calculate_lots_from_modal(100_000, 1000) == 0
+    # Zero/negative guard
+    assert calculate_lots_from_modal(0, 1000) == 0
+    assert calculate_lots_from_modal(500_000, 0) == 0
+
+    assert calculate_sell_lots_from_pct(10, 50) == 5
+    assert calculate_sell_lots_from_pct(10, 100) == 10
+    assert calculate_sell_lots_from_pct(3, 25) == 1
+    assert calculate_sell_lots_from_pct(0, 50) == 0
