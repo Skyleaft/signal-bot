@@ -12,6 +12,7 @@ from src.analyzer import (
     calculate_lot_plan,
     compute_indicators,
     display_ticker,
+    evaluate_bsjp,
     evaluate_signal,
     filter_tickers_by_price,
     normalize_idx_ticker,
@@ -165,3 +166,41 @@ def test_bot_storage_watchlist_and_alerts() -> None:
         assert storage.get_daily_channels() == []
     finally:
         storage.close()
+
+
+def test_evaluate_bsjp_strong_candidate() -> None:
+    # Mild consolidation followed by healthy green breakout closing near High with volume spike
+    base = [1000.0 - i * 2 for i in range(25)]
+    rally = [base[-1] + i * 5 for i in range(1, 20)]
+    prices = base + rally + [rally[-1] * 1.035]  # +3.5% healthy gain
+    volumes = [1_000_000] * (len(prices) - 1) + [2_200_000]
+    df = _make_ohlcv(prices, volumes=volumes)
+    # Force strong close near daily High on the last bar
+    last_idx = df.index[-1]
+    last_close = float(df.loc[last_idx, "Close"])
+    df.loc[last_idx, "Low"] = last_close * 0.97
+    df.loc[last_idx, "High"] = last_close * 1.003
+
+    cand = evaluate_bsjp(df, symbol="BRIS.JK")
+    assert cand.display_symbol == "BRIS"
+    assert cand.bsjp_score >= 7
+    assert cand.status == "LAYAK BSJP"
+    assert cand.close_position_pct >= 80.0
+    assert cand.volume_ratio >= 1.5
+    assert cand.tp_price > cand.entry_price > cand.sl_price
+    assert cand.tp_price == round_idx_tick(cand.tp_price)
+    assert cand.sl_price == round_idx_tick(cand.sl_price)
+
+
+def test_evaluate_bsjp_weak_candidate_avoid() -> None:
+    # Downtrend ending with red candle and low close near Low
+    prices = [2000.0 - i * 15 for i in range(45)]
+    df = _make_ohlcv(prices, volumes=[500_000] * len(prices))
+    last_idx = df.index[-1]
+    last_close = float(df.loc[last_idx, "Close"])
+    df.loc[last_idx, "Low"] = last_close * 0.995
+    df.loc[last_idx, "High"] = last_close * 1.05
+
+    cand = evaluate_bsjp(df, symbol="GOTO.JK")
+    assert cand.bsjp_score < 5
+    assert cand.status == "HINDARI"
