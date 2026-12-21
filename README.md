@@ -4,7 +4,7 @@ Bot Discord untuk analisis teknikal & ringkasan fundamental saham Indonesia (BEI
 
 ## Fitur Utama
 
-- **`/analisis <kode_saham> [periode]`** — Analisis lengkap saham BEI (contoh: `BBCA`, `BBRI`, `TLKM`, `IHSG`) dengan **autocomplete** kode saham, **ringkasan bahasa awam untuk pemula**, skor sinyal, rekomendasi (`STRONG BUY`, `BUY`, `HOLD`, `SELL`, `STRONG SELL`), RSI, MFI (14), OBV (Akumulasi/Distribusi), MA Cross 9/26, MACD, Bollinger Bands, Support/Resistance, Target Price & Stop Loss sesuai **fraksi harga (tick size) BEI**, ringkasan PER/PBV/Market Cap, serta grafik PNG.
+- **`/analisis <kode_saham> [periode]`** — Analisis lengkap saham BEI (contoh: `BBCA`, `BBRI`, `TLKM`, `IHSG`) dengan **autocomplete** kode saham, **ringkasan bahasa awam untuk pemula**, **cross-check TradingView (1D)**, skor sinyal, rekomendasi (`STRONG BUY`, `BUY`, `HOLD`, `SELL`, `STRONG SELL`), RSI, MFI (14), OBV (Akumulasi/Distribusi), MA Cross 9/26, MACD, Bollinger Bands, Support/Resistance, Target Price & Stop Loss sesuai **fraksi harga (tick size) BEI**, ringkasan PER/PBV/Market Cap, serta grafik PNG.
 - **`/cek_aman <kode_saham>`** — Checklist keamanan sebelum membeli (likuiditas harian, arah tren, risiko FOMO/overbought, jarak ke resistance, R:R, dan OBV) dengan rating `AMAN` / `HATI-HATI` / `BERISIKO`.
 - **`/cari_harga <harga_min> <harga_max> [periode] [filter_sinyal]`** — Cari saham BEI pada rentang harga tertentu (misal `100` s/d `200`) dengan opsi filter (`semua`, `buy_only`, `sell_only`, `oversold`, `volume_tinggi`), lalu tampilkan analisis lengkap + grafik kandidat teratas.
 - **`/screener <kategori> [filter_sinyal]`** — Scan sinyal `BUY` / `SELL` / `HOLD` untuk daftar saham populer berdasarkan kategori (`bluechip`, `perbankan`, `energi`, `telko_tech`, `konsumer`) dan filter sinyal.
@@ -17,7 +17,8 @@ Bot Discord untuk analisis teknikal & ringkasan fundamental saham Indonesia (BEI
 - **`/jurnal catat|daftar|statistik|hapus`** — Jurnal trading pribadi untuk mencatat entry/exit/alasan serta evaluasi win rate & rata-rata P&L bersih.
 - **`/kamus <istilah>`** — Kamus istilah saham BEI & indikator teknikal (ARA/ARB, BSJP, RSI, OBV, *dividend trap*, dll.) dengan bahasa sederhana dan **autocomplete**.
 - **`/dividen <kode_saham>`** — Cek *dividend yield*, *payout ratio*, *ex-dividend date*, dan riwayat pembagian dividen terakhir.
-- **`/berita <kode_saham>`** — Menampilkan berita terbaru terkait emiten dari Yahoo Finance.
+- **`/berita <kode_saham>`** — Menampilkan berita lokal terbaru dari RSS Berita Indonesia (dengan fallback Yahoo Finance) lengkap dengan **skor sentimen kata kunci** (`POSITIF` / `NETRAL` / `NEGATIF`).
+- **`/makro`** — Ringkasan sentimen makro global & komoditas (`USD/IDR`, `S&P 500`, `Hang Seng`, `Emas`, `Minyak WTI`) dengan status `RISK-ON` / `NETRAL` / `RISK-OFF` (juga tampil di `/ihsg`, `/bsjp`, dan `/jadwal_harian`).
 - **`/backtest <kode_saham> [periode]`** — Uji performa historis strategi **MA Cross 9/26 + RSI** (win rate, total return vs buy & hold, dan max drawdown).
 - **`/watchlist tambah|hapus|cek`** — Simpan dan pantau daftar saham pilihan Anda secara persisten di SQLite.
 - **`/alert_tambah|alert_daftar|alert_hapus`** — Pasang notifikasi harga otomatis (dicek berkala oleh background task bot).

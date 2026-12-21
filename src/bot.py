@@ -39,6 +39,16 @@ from src.beginner import (
 )
 from src.chart import generate_analysis_chart
 from src.config import DISCLAIMER_TEXT, IDX_CATEGORIES, IDX_STOCK_UNIVERSE, Settings
+from src.sources import (
+    MacroContext,
+    TradingViewConsensus,
+    compare_signal_consensus,
+    fetch_local_news_rss,
+    fetch_macro_context,
+    fetch_tradingview_consensus,
+    format_macro_lines,
+    summarize_news_sentiment,
+)
 from src.storage import BotStorage, DEFAULT_PAPER_CASH
 
 logging.basicConfig(
@@ -75,7 +85,10 @@ def _rec_style(recommendation: str) -> tuple[discord.Color, str]:
     return discord.Color.gold(), "🟡"
 
 
-def build_analysis_embed(analysis: StockAnalysis) -> discord.Embed:
+def build_analysis_embed(
+    analysis: StockAnalysis,
+    tv: TradingViewConsensus | None = None,
+) -> discord.Embed:
     """Build a rich Discord Embed from StockAnalysis."""
     color, badge = _rec_style(analysis.recommendation)
     sign = "+" if analysis.change >= 0 else ""
@@ -141,6 +154,15 @@ def build_analysis_embed(analysis: StockAnalysis) -> discord.Embed:
 
     reasons_text = "\n".join(f"• {r}" for r in analysis.reasons) if analysis.reasons else "-"
     embed.add_field(name="Alasan Sinyal", value=reasons_text, inline=False)
+    if tv is not None:
+        embed.add_field(
+            name="Cross-Check Multi-Sumber (TradingView 1D)",
+            value=(
+                f"{compare_signal_consensus(analysis.recommendation, tv)}\n"
+                f"Oscillators: `{tv.osc_recommendation}` | Moving Averages: `{tv.ma_recommendation}`"
+            ),
+            inline=False,
+        )
     embed.set_footer(text=DISCLAIMER_TEXT)
     return embed
 
@@ -159,6 +181,7 @@ def build_bsjp_embed(
     min_score: int,
     total_scanned: int,
     title_prefix: str = "🌅 Screener BSJP (Beli Sore Jual Pagi)",
+    macro: MacroContext | None = None,
 ) -> discord.Embed:
     """Build a Discord Embed summarizing BSJP screening candidates."""
     if not candidates:
@@ -196,6 +219,14 @@ def build_bsjp_embed(
         embed.add_field(
             name=f"⭐ Alasan Kandidat Teratas ({top.display_symbol})",
             value="\n".join(f"• {s}" for s in top.signals[:5]),
+            inline=False,
+        )
+
+    if macro is not None and macro.quotes:
+        tone_icon = "🟢" if macro.risk_tone == "RISK-ON" else ("🔴" if macro.risk_tone == "RISK-OFF" else "🟡")
+        embed.add_field(
+            name=f"{tone_icon} Konteks Global ({macro.risk_tone})",
+            value=f"{macro.note}\n{format_macro_lines(macro)}",
             inline=False,
         )
 
@@ -302,8 +333,9 @@ class IDXStockBot(commands.Bot):
 
         if hhmm == "15:35":
             try:
-                candidates, total_scanned = await asyncio.to_thread(
-                    screen_bsjp, None, None, None, 5, 5, "3mo"
+                (candidates, total_scanned), macro = await asyncio.gather(
+                    asyncio.to_thread(screen_bsjp, None, None, None, 5, 5, "3mo"),
+                    asyncio.to_thread(fetch_macro_context),
                 )
             except Exception:
                 logger.warning("Gagal menjalankan screener BSJP terjadwal.")
@@ -315,6 +347,7 @@ class IDXStockBot(commands.Bot):
                 min_score=5,
                 total_scanned=total_scanned,
                 title_prefix="🌅 Sinyal BSJP Sore (15:35 WIB)",
+                macro=macro,
             )
             for ch_id in channels:
                 channel = self.get_channel(ch_id)
@@ -326,10 +359,12 @@ class IDXStockBot(commands.Bot):
             return
 
         tickers = ["IHSG", *IDX_CATEGORIES["bluechip"][:6]]
+        macro_task = asyncio.to_thread(fetch_macro_context)
         results = await asyncio.gather(
             *(asyncio.to_thread(analyze_stock, t, "6mo") for t in tickers),
             return_exceptions=True,
         )
+        macro = await macro_task
         valid = [r for r in results if isinstance(r, StockAnalysis)]
         if not valid:
             return
@@ -349,6 +384,13 @@ class IDXStockBot(commands.Bot):
             description="\n".join(lines),
             color=discord.Color.blurple(),
         )
+        if macro.quotes:
+            tone_icon = "🟢" if macro.risk_tone == "RISK-ON" else ("🔴" if macro.risk_tone == "RISK-OFF" else "🟡")
+            embed.add_field(
+                name=f"{tone_icon} Konteks Global ({macro.risk_tone})",
+                value=f"{macro.note}\n{format_macro_lines(macro)}",
+                inline=False,
+            )
         embed.set_footer(text=DISCLAIMER_TEXT)
 
         for ch_id in channels:
@@ -783,8 +825,11 @@ def create_bot(settings: Settings) -> IDXStockBot:
     ) -> None:
         await interaction.response.defer(thinking=True)
         try:
-            analysis = await asyncio.to_thread(analyze_stock, kode_saham, periode)
-            embed = build_analysis_embed(analysis)
+            analysis, tv = await asyncio.gather(
+                asyncio.to_thread(analyze_stock, kode_saham, periode),
+                asyncio.to_thread(fetch_tradingview_consensus, kode_saham),
+            )
+            embed = build_analysis_embed(analysis, tv=tv)
             chart_buf = await asyncio.to_thread(generate_analysis_chart, analysis)
             if chart_buf is not None:
                 file = discord.File(chart_buf, filename=f"{analysis.display_symbol}_chart.png")
@@ -806,17 +851,20 @@ def create_bot(settings: Settings) -> IDXStockBot:
         await interaction.response.defer(thinking=True)
         try:
             tickers = ["IHSG", "BBCA", "BBRI", "BMRI", "TLKM", "ASII"]
+            macro_task = asyncio.to_thread(fetch_macro_context)
+            tv_task = asyncio.to_thread(fetch_tradingview_consensus, "IHSG")
             results = await asyncio.gather(
                 *(asyncio.to_thread(analyze_stock, t, "6mo") for t in tickers),
                 return_exceptions=True,
             )
+            macro, tv_ihsg = await asyncio.gather(macro_task, tv_task)
 
             ihsg_res = results[0]
             if isinstance(ihsg_res, Exception):
                 await interaction.followup.send(f"⚠️ Gagal mengambil data IHSG: {ihsg_res}")
                 return
 
-            embed = build_analysis_embed(ihsg_res)
+            embed = build_analysis_embed(ihsg_res, tv=tv_ihsg)
             summary_lines: list[str] = []
             for ticker, res in zip(tickers[1:], results[1:]):
                 if isinstance(res, Exception):
@@ -834,6 +882,13 @@ def create_bot(settings: Settings) -> IDXStockBot:
                 value="\n".join(summary_lines) or "-",
                 inline=False,
             )
+            if macro.quotes:
+                tone_icon = "🟢" if macro.risk_tone == "RISK-ON" else ("🔴" if macro.risk_tone == "RISK-OFF" else "🟡")
+                embed.add_field(
+                    name=f"{tone_icon} Konteks Global ({macro.risk_tone})",
+                    value=f"{macro.note}\n{format_macro_lines(macro)}",
+                    inline=False,
+                )
             await interaction.followup.send(embed=embed)
         except Exception as exc:
             logger.exception("Error saat menjalankan /ihsg")
@@ -900,20 +955,24 @@ def create_bot(settings: Settings) -> IDXStockBot:
         await interaction.response.defer(thinking=True)
         try:
             symbols = IDX_CATEGORIES.get(kategori) if kategori != "semua" else None
-            candidates, total_scanned = await asyncio.to_thread(
-                screen_bsjp,
-                symbols,
-                float(harga_min) if harga_min is not None else None,
-                float(harga_max) if harga_max is not None else None,
-                skor_min,
-                8,
-                "3mo",
+            (candidates, total_scanned), macro = await asyncio.gather(
+                asyncio.to_thread(
+                    screen_bsjp,
+                    symbols,
+                    float(harga_min) if harga_min is not None else None,
+                    float(harga_max) if harga_max is not None else None,
+                    skor_min,
+                    8,
+                    "3mo",
+                ),
+                asyncio.to_thread(fetch_macro_context),
             )
             embed = build_bsjp_embed(
                 candidates=candidates,
                 kategori=kategori,
                 min_score=skor_min,
                 total_scanned=total_scanned,
+                macro=macro,
             )
 
             if tampilkan_chart and candidates and candidates[0].analysis is not None:
@@ -1258,7 +1317,10 @@ def create_bot(settings: Settings) -> IDXStockBot:
     async def cek_aman_cmd(interaction: discord.Interaction, kode_saham: str) -> None:
         await interaction.response.defer(thinking=True)
         try:
-            analysis = await asyncio.to_thread(analyze_stock, kode_saham, "6mo")
+            analysis, tv = await asyncio.gather(
+                asyncio.to_thread(analyze_stock, kode_saham, "6mo"),
+                asyncio.to_thread(fetch_tradingview_consensus, kode_saham),
+            )
             report = evaluate_safety_check(analysis)
             if report.rating == "AMAN":
                 color, badge = discord.Color.green(), "🟢"
@@ -1281,6 +1343,12 @@ def create_bot(settings: Settings) -> IDXStockBot:
                 ),
                 color=color,
             )
+            if tv is not None:
+                embed.add_field(
+                    name="Validasi Silang TradingView (1D)",
+                    value=compare_signal_consensus(analysis.recommendation, tv),
+                    inline=False,
+                )
             embed.set_footer(text=DISCLAIMER_TEXT)
             await interaction.followup.send(embed=embed)
         except StockDataError as exc:
@@ -1448,22 +1516,82 @@ def create_bot(settings: Settings) -> IDXStockBot:
             await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
 
     @bot.tree.command(
+        name="makro",
+        description="Ringkasan sentimen makro global & komoditas (USD/IDR, S&P 500, Hang Seng, Emas, Minyak)",
+    )
+    async def makro_cmd(interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True)
+        macro = await asyncio.to_thread(fetch_macro_context)
+        if not macro.quotes:
+            await interaction.followup.send("⚠️ Data makro global sementara tidak tersedia.")
+            return
+
+        if macro.risk_tone == "RISK-ON":
+            color, icon = discord.Color.green(), "🟢"
+        elif macro.risk_tone == "RISK-OFF":
+            color, icon = discord.Color.red(), "🔴"
+        else:
+            color, icon = discord.Color.gold(), "🟡"
+
+        embed = discord.Embed(
+            title=f"{icon} Konteks Makro & Komoditas — {macro.risk_tone}",
+            description=f"{macro.note}\n\n{format_macro_lines(macro)}",
+            color=color,
+        )
+        embed.set_footer(
+            text="Tips: USD/IDR naik berarti Rupiah melemah (biasanya tekanan bagi IHSG). " + DISCLAIMER_TEXT
+        )
+        await interaction.followup.send(embed=embed)
+
+    @bot.tree.command(
         name="berita",
-        description="Lihat berita terbaru terkait saham BEI tertentu",
+        description="Lihat berita lokal terbaru & sentimen kata kunci untuk saham BEI",
     )
     @app_commands.describe(kode_saham="Kode saham BEI (contoh: BBCA, TLKM)")
     @app_commands.autocomplete(kode_saham=ticker_autocomplete)
     async def berita_cmd(interaction: discord.Interaction, kode_saham: str) -> None:
         await interaction.response.defer(thinking=True)
         try:
+            code, local_items = await asyncio.to_thread(fetch_local_news_rss, kode_saham, 5)
+            if local_items:
+                summary = summarize_news_sentiment(local_items)
+                if summary.label == "POSITIF":
+                    color, s_icon = discord.Color.green(), "🟢"
+                elif summary.label == "NEGATIF":
+                    color, s_icon = discord.Color.red(), "🔴"
+                else:
+                    color, s_icon = discord.Color.blurple(), "🟡"
+
+                lines: list[str] = []
+                for item in local_items:
+                    badge = "🟢" if item.sentiment == "POSITIF" else ("🔴" if item.sentiment == "NEGATIF" else "⚪")
+                    title_part = f"[{item.title}]({item.link})" if item.link else f"**{item.title}**"
+                    lines.append(f"{badge} {title_part}\n  _{item.source} • {item.published_at} • {item.sentiment}_")
+
+                embed = discord.Embed(
+                    title=f"📰 Berita & Sentimen — {code} ({s_icon} {summary.label})",
+                    description=(
+                        f"Sentimen judul: `+{summary.positive_count} positif` | "
+                        f"`{summary.neutral_count} netral` | `-{summary.negative_count} negatif`\n\n"
+                        + "\n\n".join(lines)
+                    ),
+                    color=color,
+                )
+                embed.set_footer(
+                    text="Sumber: RSS Berita Indonesia (Google News ID) • Sentimen berbasis kata kunci otomatis."
+                )
+                await interaction.followup.send(embed=embed)
+                return
+
+            # Fallback ke Yahoo Finance news jika RSS lokal kosong
             code, items = await asyncio.to_thread(fetch_stock_news, kode_saham, 5)
             if not items:
                 await interaction.followup.send(
-                    f"ℹ️ Belum ada berita terbaru untuk **{code}** di sumber Yahoo Finance."
+                    f"ℹ️ Belum ada berita terbaru untuk **{code}**."
                 )
                 return
 
-            lines: list[str] = []
+            lines = []
             for item in items:
                 title_part = f"[{item.title}]({item.link})" if item.link else f"**{item.title}**"
                 lines.append(f"• {title_part}\n  _{item.publisher} • {item.published_at}_")
@@ -1495,7 +1623,8 @@ def create_bot(settings: Settings) -> IDXStockBot:
                 "• `/bsjp [kategori] [harga_min] [harga_max] [skor_min]` — Screener BSJP (Beli Sore Jual Pagi) + TP/SL ketat\n"
                 "• `/bandingkan <saham1> <saham2>` — Bandingkan 2 saham secara berdampingan\n"
                 "• `/backtest <kode_saham> [periode]` — Uji win rate strategi MA Cross 9/26 + RSI\n"
-                "• `/ihsg` — Ringkasan IHSG & saham blue chip utama"
+                "• `/ihsg` — Ringkasan IHSG, blue chip, TradingView & konteks makro\n"
+                "• `/makro` — Sentimen makro global & komoditas (USD/IDR, S&P 500, HSI, Emas, Minyak)"
             ),
             inline=False,
         )
