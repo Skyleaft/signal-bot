@@ -115,6 +115,27 @@ class JournalStats:
 DEFAULT_PAPER_CASH = 100_000_000.0  # Rp 100 juta
 
 
+def calculate_lots_from_modal(
+    modal: float,
+    price: float,
+    buy_fee_pct: float = 0.15,
+) -> int:
+    """Calculate maximum whole IDX lots purchasable with `modal` including broker buy fee."""
+    if modal <= 0 or price <= 0:
+        return 0
+    cost_per_lot = price * 100.0 * (1.0 + buy_fee_pct / 100.0)
+    return max(0, int(modal // cost_per_lot))
+
+
+def calculate_sell_lots_from_pct(owned_lots: int, pct: int) -> int:
+    """Calculate whole lots to sell from `owned_lots` based on percentage (e.g. 25, 50, 75, 100)."""
+    if owned_lots <= 0 or pct <= 0:
+        return 0
+    if pct >= 100:
+        return owned_lots
+    return max(1, int(owned_lots * (pct / 100.0)))
+
+
 class BotStorage:
     """Lightweight SQLite storage wrapper for bot state."""
 

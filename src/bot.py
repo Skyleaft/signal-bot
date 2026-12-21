@@ -51,7 +51,12 @@ from src.sources import (
     format_macro_lines,
     summarize_news_sentiment,
 )
-from src.storage import BotStorage, DEFAULT_PAPER_CASH
+from src.storage import (
+    BotStorage,
+    DEFAULT_PAPER_CASH,
+    calculate_lots_from_modal,
+    calculate_sell_lots_from_pct,
+)
 from src.views import (
     BSJPActionView,
     MacroActionView,
@@ -709,10 +714,11 @@ class SimulasiGroup(app_commands.Group):
         super().__init__(name="simulasi", description="Paper trading saham BEI dengan modal virtual (tanpa risiko)")
         self.storage = storage
 
-    @app_commands.command(name="beli", description="Beli saham virtual (1 lot = 100 lembar, termasuk fee beli 0.15%)")
+    @app_commands.command(name="beli", description="Beli saham virtual pakai jumlah lot ATAU nominal modal (auto-hitung lot)")
     @app_commands.describe(
         kode_saham="Kode saham BEI (contoh: BBCA)",
-        lot="Jumlah lot yang ingin dibeli",
+        lot="Jumlah lot yang ingin dibeli (opsional jika mengisi modal)",
+        modal="Nominal Rupiah yang ingin dibelikan (contoh: 500000 → auto hitung lot)",
         harga="Opsional: harga beli custom (kosongkan untuk pakai harga pasar terbaru)",
     )
     @app_commands.autocomplete(kode_saham=ticker_autocomplete)
@@ -720,9 +726,17 @@ class SimulasiGroup(app_commands.Group):
         self,
         interaction: discord.Interaction,
         kode_saham: str,
-        lot: app_commands.Range[int, 1, 100000],
+        lot: app_commands.Range[int, 1, 100000] | None = None,
+        modal: app_commands.Range[int, 10000, 100000000000] | None = None,
         harga: app_commands.Range[int, 1, 1000000] | None = None,
     ) -> None:
+        if lot is None and modal is None:
+            await interaction.response.send_message(
+                "⚠️ Isi salah satu parameter: **`lot`** atau **`modal`** (contoh: `modal: 500000` untuk auto-hitung lot).",
+                ephemeral=True,
+            )
+            return
+
         await interaction.response.defer(thinking=True)
         try:
             symbol = normalize_idx_ticker(kode_saham)
@@ -735,14 +749,29 @@ class SimulasiGroup(app_commands.Group):
                     await interaction.followup.send(f"⚠️ Harga pasar untuk `{symbol}` tidak ditemukan.", ephemeral=True)
                     return
 
-            tx = self.storage.paper_buy(interaction.user.id, symbol, int(lot), exec_price)
+            auto_note = ""
+            if lot is not None:
+                final_lots = int(lot)
+            else:
+                final_lots = calculate_lots_from_modal(float(modal), exec_price)
+                cost_1_lot = exec_price * 100 * 1.0015
+                if final_lots <= 0:
+                    await interaction.followup.send(
+                        f"⚠️ Modal **Rp {modal:,.0f}** belum cukup untuk 1 lot **{display_ticker(symbol)}** "
+                        f"di harga {_fmt_price(exec_price)} (butuh minimal **Rp {cost_1_lot:,.0f}** termasuk fee 0,15%).",
+                        ephemeral=True,
+                    )
+                    return
+                auto_note = f"\n*(Auto-hitung dari modal Rp {modal:,.0f} → `{final_lots:,} lot`)*"
+
+            tx = self.storage.paper_buy(interaction.user.id, symbol, final_lots, exec_price)
             self.storage.set_paper_notify_channel(interaction.user.id, interaction.channel_id)
             pf = self.storage.get_paper_portfolio(interaction.user.id)
             code = display_ticker(symbol)
             embed = discord.Embed(
                 title=f"🟢 Simulasi Beli Berhasil — {code}",
                 description=(
-                    f"**Jumlah:** `{tx.lots:,} lot` ({tx.lots * 100:,} lembar)\n"
+                    f"**Jumlah:** `{tx.lots:,} lot` ({tx.lots * 100:,} lembar){auto_note}\n"
                     f"**Harga:** {_fmt_price(tx.price)}\n"
                     f"**Fee Beli (0,15%):** Rp {tx.fee:,.0f}\n"
                     f"**Total Bayar:** Rp {tx.total:,.0f}\n"
@@ -756,10 +785,11 @@ class SimulasiGroup(app_commands.Group):
         except (StockDataError, ValueError) as exc:
             await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
 
-    @app_commands.command(name="jual", description="Jual saham virtual (termasuk fee jual 0.25%)")
+    @app_commands.command(name="jual", description="Jual saham virtual pakai jumlah lot ATAU persentase kepemilikan")
     @app_commands.describe(
         kode_saham="Kode saham BEI (contoh: BBCA)",
-        lot="Jumlah lot yang ingin dijual",
+        lot="Jumlah lot yang ingin dijual (opsional jika memilih persen)",
+        persen="Persentase lot yang ingin dijual (25%, 50%, 75%, atau 100%)",
         harga="Opsional: harga jual custom (kosongkan untuk pakai harga pasar terbaru)",
     )
     @app_commands.autocomplete(kode_saham=ticker_autocomplete)
@@ -767,9 +797,17 @@ class SimulasiGroup(app_commands.Group):
         self,
         interaction: discord.Interaction,
         kode_saham: str,
-        lot: app_commands.Range[int, 1, 100000],
+        lot: app_commands.Range[int, 1, 100000] | None = None,
+        persen: Literal[25, 50, 75, 100] | None = None,
         harga: app_commands.Range[int, 1, 1000000] | None = None,
     ) -> None:
+        if lot is None and persen is None:
+            await interaction.response.send_message(
+                "⚠️ Isi salah satu parameter: **`lot`** atau **`persen`** (mis. `persen: 100` untuk jual semua).",
+                ephemeral=True,
+            )
+            return
+
         await interaction.response.defer(thinking=True)
         try:
             symbol = normalize_idx_ticker(kode_saham)
@@ -782,7 +820,21 @@ class SimulasiGroup(app_commands.Group):
                     await interaction.followup.send(f"⚠️ Harga pasar untuk `{symbol}` tidak ditemukan.", ephemeral=True)
                     return
 
-            tx = self.storage.paper_sell(interaction.user.id, symbol, int(lot), exec_price)
+            auto_note = ""
+            if lot is not None:
+                final_lots = int(lot)
+            else:
+                pf_check = self.storage.get_paper_portfolio(interaction.user.id)
+                owned = next((p.lots for p in pf_check.positions if p.symbol == symbol), 0)
+                final_lots = calculate_sell_lots_from_pct(owned, int(persen))
+                if final_lots <= 0:
+                    await interaction.followup.send(
+                        f"⚠️ Anda belum memiliki posisi **{display_ticker(symbol)}**.", ephemeral=True
+                    )
+                    return
+                auto_note = f"\n*(Auto-hitung `{persen}%` dari `{owned:,} lot` → `{final_lots:,} lot`)*"
+
+            tx = self.storage.paper_sell(interaction.user.id, symbol, final_lots, exec_price)
             self.storage.set_paper_notify_channel(interaction.user.id, interaction.channel_id)
             pf = self.storage.get_paper_portfolio(interaction.user.id)
             pnl = tx.realized_pnl or 0.0
@@ -791,7 +843,7 @@ class SimulasiGroup(app_commands.Group):
             embed = discord.Embed(
                 title=f"🔴 Simulasi Jual Berhasil — {code}",
                 description=(
-                    f"**Jumlah:** `{tx.lots:,} lot` ({tx.lots * 100:,} lembar)\n"
+                    f"**Jumlah:** `{tx.lots:,} lot` ({tx.lots * 100:,} lembar){auto_note}\n"
                     f"**Harga:** {_fmt_price(tx.price)}\n"
                     f"**Fee Jual (0,25%):** Rp {tx.fee:,.0f}\n"
                     f"**Hasil Bersih:** Rp {tx.total:,.0f}\n"
@@ -865,36 +917,61 @@ class SimulasiGroup(app_commands.Group):
 
     @app_commands.command(
         name="limit_beli",
-        description="Pasang limit order beli otomatis (tereksekusi saat harga asli <= harga limit)",
+        description="Pasang limit order beli otomatis (pakai jumlah lot ATAU nominal modal)",
     )
     @app_commands.describe(
         kode_saham="Kode saham BEI (contoh: BBCA)",
-        lot="Jumlah lot yang ingin dibeli",
         harga_limit="Target harga beli maksimum (Rp)",
+        lot="Jumlah lot (opsional jika mengisi modal)",
+        modal="Nominal Rupiah (contoh: 500000 → auto hitung lot dari harga_limit)",
     )
     @app_commands.autocomplete(kode_saham=ticker_autocomplete)
     async def limit_beli(
         self,
         interaction: discord.Interaction,
         kode_saham: str,
-        lot: app_commands.Range[int, 1, 100000],
         harga_limit: app_commands.Range[int, 1, 1000000],
+        lot: app_commands.Range[int, 1, 100000] | None = None,
+        modal: app_commands.Range[int, 10000, 100000000000] | None = None,
     ) -> None:
+        if lot is None and modal is None:
+            await interaction.response.send_message(
+                "⚠️ Isi salah satu parameter: **`lot`** atau **`modal`** (contoh: `modal: 500000`).",
+                ephemeral=True,
+            )
+            return
+
         await interaction.response.defer(thinking=True)
         try:
             symbol = normalize_idx_ticker(kode_saham)
             prices = await asyncio.to_thread(fetch_latest_prices, [symbol])
             cur_price = prices.get(symbol)
+            code = display_ticker(symbol)
+
+            auto_note = ""
+            if lot is not None:
+                final_lots = int(lot)
+            else:
+                final_lots = calculate_lots_from_modal(float(modal), float(harga_limit))
+                cost_1_lot = float(harga_limit) * 100 * 1.0015
+                if final_lots <= 0:
+                    await interaction.followup.send(
+                        f"⚠️ Modal **Rp {modal:,.0f}** belum cukup untuk 1 lot **{code}** "
+                        f"di harga limit {_fmt_price(float(harga_limit))} (butuh minimal **Rp {cost_1_lot:,.0f}**).",
+                        ephemeral=True,
+                    )
+                    return
+                auto_note = f"\n*(Auto-hitung dari modal Rp {modal:,.0f} → `{final_lots:,} lot`)*"
+
             channel_id = interaction.channel_id or 0
             order = self.storage.place_limit_order(
                 user_id=interaction.user.id,
                 channel_id=channel_id,
                 symbol=symbol,
                 side="BUY",
-                lots=int(lot),
+                lots=final_lots,
                 limit_price=float(harga_limit),
             )
-            code = display_ticker(symbol)
             cur_txt = _fmt_price(cur_price) if cur_price else "-"
 
             # Instant fill check if current real price already meets limit
@@ -906,7 +983,7 @@ class SimulasiGroup(app_commands.Group):
                         title=f"🟢 Limit Order #{order.id} Langsung Terisi — BUY {code}",
                         description=(
                             f"Harga pasar ({cur_txt}) sudah ≤ limit ({_fmt_price(order.limit_price)}).\n"
-                            f"**Jumlah:** `{tx.lots:,} lot` @ **{_fmt_price(tx.price)}**\n"
+                            f"**Jumlah:** `{tx.lots:,} lot` @ **{_fmt_price(tx.price)}**{auto_note}\n"
                             f"**Fee Beli (0,15%):** Rp {tx.fee:,.0f} | **Total:** Rp {tx.total:,.0f}"
                         ),
                         color=discord.Color.green(),
@@ -918,7 +995,7 @@ class SimulasiGroup(app_commands.Group):
             embed = discord.Embed(
                 title=f"⏳ Limit Order #{order.id} Aktif — BUY {code}",
                 description=(
-                    f"**Jumlah:** `{order.lots:,} lot` ({order.lots * 100:,} lembar)\n"
+                    f"**Jumlah:** `{order.lots:,} lot` ({order.lots * 100:,} lembar){auto_note}\n"
                     f"**Harga Limit:** **{_fmt_price(order.limit_price)}** (Harga pasar: {cur_txt})\n"
                     f"Order akan tereksekusi otomatis saat harga pasar asli **≤ {_fmt_price(order.limit_price)}**."
                 ),
@@ -932,36 +1009,60 @@ class SimulasiGroup(app_commands.Group):
 
     @app_commands.command(
         name="limit_jual",
-        description="Pasang limit order jual otomatis (tereksekusi saat harga asli >= harga limit)",
+        description="Pasang limit order jual otomatis (pakai jumlah lot ATAU persentase kepemilikan)",
     )
     @app_commands.describe(
         kode_saham="Kode saham BEI (contoh: BBCA)",
-        lot="Jumlah lot yang ingin dijual",
         harga_limit="Target harga jual minimum (Rp)",
+        lot="Jumlah lot (opsional jika memilih persen)",
+        persen="Persentase lot yang ingin dijual (25%, 50%, 75%, atau 100%)",
     )
     @app_commands.autocomplete(kode_saham=ticker_autocomplete)
     async def limit_jual(
         self,
         interaction: discord.Interaction,
         kode_saham: str,
-        lot: app_commands.Range[int, 1, 100000],
         harga_limit: app_commands.Range[int, 1, 1000000],
+        lot: app_commands.Range[int, 1, 100000] | None = None,
+        persen: Literal[25, 50, 75, 100] | None = None,
     ) -> None:
+        if lot is None and persen is None:
+            await interaction.response.send_message(
+                "⚠️ Isi salah satu parameter: **`lot`** atau **`persen`** (mis. `persen: 100` untuk jual semua).",
+                ephemeral=True,
+            )
+            return
+
         await interaction.response.defer(thinking=True)
         try:
             symbol = normalize_idx_ticker(kode_saham)
             prices = await asyncio.to_thread(fetch_latest_prices, [symbol])
             cur_price = prices.get(symbol)
+            code = display_ticker(symbol)
+
+            auto_note = ""
+            if lot is not None:
+                final_lots = int(lot)
+            else:
+                pf_check = self.storage.get_paper_portfolio(interaction.user.id)
+                owned = next((p.lots for p in pf_check.positions if p.symbol == symbol), 0)
+                final_lots = calculate_sell_lots_from_pct(owned, int(persen))
+                if final_lots <= 0:
+                    await interaction.followup.send(
+                        f"⚠️ Anda belum memiliki posisi **{code}**.", ephemeral=True
+                    )
+                    return
+                auto_note = f"\n*(Auto-hitung `{persen}%` dari `{owned:,} lot` → `{final_lots:,} lot`)*"
+
             channel_id = interaction.channel_id or 0
             order = self.storage.place_limit_order(
                 user_id=interaction.user.id,
                 channel_id=channel_id,
                 symbol=symbol,
                 side="SELL",
-                lots=int(lot),
+                lots=final_lots,
                 limit_price=float(harga_limit),
             )
-            code = display_ticker(symbol)
             cur_txt = _fmt_price(cur_price) if cur_price else "-"
 
             if cur_price is not None and cur_price >= order.limit_price:
@@ -973,7 +1074,7 @@ class SimulasiGroup(app_commands.Group):
                         title=f"🔴 Limit Order #{order.id} Langsung Terisi — SELL {code}",
                         description=(
                             f"Harga pasar ({cur_txt}) sudah ≥ limit ({_fmt_price(order.limit_price)}).\n"
-                            f"**Jumlah:** `{tx.lots:,} lot` @ **{_fmt_price(tx.price)}**\n"
+                            f"**Jumlah:** `{tx.lots:,} lot` @ **{_fmt_price(tx.price)}**{auto_note}\n"
                             f"**Fee Jual (0,25%):** Rp {tx.fee:,.0f} | **P&L:** `Rp {pnl:+,.0f}`"
                         ),
                         color=discord.Color.green() if pnl >= 0 else discord.Color.red(),
@@ -985,7 +1086,7 @@ class SimulasiGroup(app_commands.Group):
             embed = discord.Embed(
                 title=f"⏳ Limit Order #{order.id} Aktif — SELL {code}",
                 description=(
-                    f"**Jumlah:** `{order.lots:,} lot` ({order.lots * 100:,} lembar)\n"
+                    f"**Jumlah:** `{order.lots:,} lot` ({order.lots * 100:,} lembar){auto_note}\n"
                     f"**Harga Limit:** **{_fmt_price(order.limit_price)}** (Harga pasar: {cur_txt})\n"
                     f"Order akan tereksekusi otomatis saat harga pasar asli **≥ {_fmt_price(order.limit_price)}**."
                 ),
