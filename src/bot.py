@@ -52,6 +52,12 @@ from src.sources import (
     summarize_news_sentiment,
 )
 from src.storage import BotStorage, DEFAULT_PAPER_CASH
+from src.views import (
+    BSJPActionView,
+    MacroActionView,
+    PortfolioActionView,
+    StockActionView,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -552,11 +558,16 @@ class IDXStockBot(commands.Bot):
                 title_prefix="🌅 Sinyal BSJP Sore (15:35 WIB)",
                 macro=macro,
             )
+            bsjp_view = (
+                BSJPActionView(self.storage, candidates[0].display_symbol, build_analysis_embed)
+                if candidates
+                else None
+            )
             for ch_id in channels:
                 channel = self.get_channel(ch_id)
                 if isinstance(channel, discord.abc.Messageable):
                     try:
-                        await channel.send(embed=embed)
+                        await channel.send(embed=embed, view=bsjp_view)
                     except Exception:
                         logger.warning("Gagal mengirim sinyal BSJP ke channel %s", ch_id)
             return
@@ -645,7 +656,13 @@ class IDXStockBot(commands.Bot):
                             title_prefix="🌙 Ringkasan Akhir Pasar (16:15 WIB)",
                             save_snapshot=True,
                         )
-                        await target_ch.send(content=f"<@{uid}>", embed=eod_embed)
+                        pf_view = PortfolioActionView(
+                            storage=self.storage,
+                            user_id=uid,
+                            display_name=label,
+                            build_eod_embed_fn=build_paper_eod_embed,
+                        )
+                        await target_ch.send(content=f"<@{uid}>", embed=eod_embed, view=pf_view)
                     except Exception:
                         logger.warning("Gagal mengirim ringkasan EOD simulasi untuk user %s", uid)
 
@@ -838,7 +855,13 @@ class SimulasiGroup(app_commands.Group):
             inline=False,
         )
         embed.set_footer(text="Mode Simulasi (Paper Trading) — gunakan /simulasi reset untuk mengulang modal.")
-        await interaction.followup.send(embed=embed)
+        pf_view = PortfolioActionView(
+            storage=self.storage,
+            user_id=interaction.user.id,
+            display_name=interaction.user.display_name,
+            build_eod_embed_fn=build_paper_eod_embed,
+        )
+        await interaction.followup.send(embed=embed, view=pf_view)
 
     @app_commands.command(
         name="limit_beli",
@@ -1041,7 +1064,13 @@ class SimulasiGroup(app_commands.Group):
             title_prefix="📊 Ringkasan Akhir Pasar (Simulasi)",
             save_snapshot=False,
         )
-        await interaction.followup.send(embed=embed)
+        pf_view = PortfolioActionView(
+            storage=self.storage,
+            user_id=interaction.user.id,
+            display_name=interaction.user.display_name,
+            build_eod_embed_fn=build_paper_eod_embed,
+        )
+        await interaction.followup.send(embed=embed, view=pf_view)
 
     @app_commands.command(name="riwayat", description="Lihat riwayat transaksi simulasi terakhir Anda")
     async def riwayat(self, interaction: discord.Interaction) -> None:
@@ -1285,13 +1314,19 @@ def create_bot(settings: Settings) -> IDXStockBot:
                 asyncio.to_thread(fetch_tradingview_consensus, kode_saham),
             )
             embed = build_analysis_embed(analysis, tv=tv)
+            action_view = StockActionView(
+                storage=bot.storage,
+                symbol=analysis.symbol,
+                build_analysis_embed_fn=build_analysis_embed,
+                period=periode,
+            )
             chart_buf = await asyncio.to_thread(generate_analysis_chart, analysis)
             if chart_buf is not None:
                 file = discord.File(chart_buf, filename=f"{analysis.display_symbol}_chart.png")
                 embed.set_image(url=f"attachment://{analysis.display_symbol}_chart.png")
-                await interaction.followup.send(embed=embed, file=file)
+                await interaction.followup.send(embed=embed, file=file, view=action_view)
             else:
-                await interaction.followup.send(embed=embed)
+                await interaction.followup.send(embed=embed, view=action_view)
         except StockDataError as exc:
             await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
         except Exception as exc:
@@ -1344,7 +1379,13 @@ def create_bot(settings: Settings) -> IDXStockBot:
                     value=f"{macro.note}\n{format_macro_lines(macro)}",
                     inline=False,
                 )
-            await interaction.followup.send(embed=embed)
+            ihsg_view = StockActionView(
+                storage=bot.storage,
+                symbol="IHSG",
+                build_analysis_embed_fn=build_analysis_embed,
+                period="6mo",
+            )
+            await interaction.followup.send(embed=embed, view=ihsg_view)
         except Exception as exc:
             logger.exception("Error saat menjalankan /ihsg")
             await interaction.followup.send(f"❌ Terjadi kesalahan: {exc}", ephemeral=True)
@@ -1430,6 +1471,11 @@ def create_bot(settings: Settings) -> IDXStockBot:
                 macro=macro,
             )
 
+            bsjp_view = (
+                BSJPActionView(bot.storage, candidates[0].display_symbol, build_analysis_embed)
+                if candidates
+                else None
+            )
             if tampilkan_chart and candidates and candidates[0].analysis is not None:
                 top_analysis = candidates[0].analysis
                 chart_buf = await asyncio.to_thread(generate_analysis_chart, top_analysis)
@@ -1437,10 +1483,10 @@ def create_bot(settings: Settings) -> IDXStockBot:
                     filename = f"{top_analysis.display_symbol}_bsjp.png"
                     file = discord.File(chart_buf, filename=filename)
                     embed.set_image(url=f"attachment://{filename}")
-                    await interaction.followup.send(embed=embed, file=file)
+                    await interaction.followup.send(embed=embed, file=file, view=bsjp_view)
                     return
 
-            await interaction.followup.send(embed=embed)
+            await interaction.followup.send(embed=embed, view=bsjp_view)
         except StockDataError as exc:
             await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
         except Exception as exc:
@@ -1559,13 +1605,19 @@ def create_bot(settings: Settings) -> IDXStockBot:
             top_embed = build_analysis_embed(top_pick)
             top_embed.title = f"⭐ Kandidat Teratas: {top_embed.title}"
 
+            top_view = StockActionView(
+                storage=bot.storage,
+                symbol=top_pick.symbol,
+                build_analysis_embed_fn=build_analysis_embed,
+                period=periode,
+            )
             chart_buf = await asyncio.to_thread(generate_analysis_chart, top_pick)
             if chart_buf is not None:
                 file = discord.File(chart_buf, filename=f"{top_pick.display_symbol}_chart.png")
                 top_embed.set_image(url=f"attachment://{top_pick.display_symbol}_chart.png")
-                await interaction.followup.send(embeds=[summary_embed, top_embed], file=file)
+                await interaction.followup.send(embeds=[summary_embed, top_embed], file=file, view=top_view)
             else:
-                await interaction.followup.send(embeds=[summary_embed, top_embed])
+                await interaction.followup.send(embeds=[summary_embed, top_embed], view=top_view)
         except StockDataError as exc:
             await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
         except Exception as exc:
@@ -1665,7 +1717,13 @@ def create_bot(settings: Settings) -> IDXStockBot:
                 inline=False,
             )
             embed.set_footer(text=DISCLAIMER_TEXT)
-            await interaction.followup.send(embed=embed)
+            bt_view = StockActionView(
+                storage=bot.storage,
+                symbol=res.symbol,
+                build_analysis_embed_fn=build_analysis_embed,
+                period="6mo",
+            )
+            await interaction.followup.send(embed=embed, view=bt_view)
         except StockDataError as exc:
             await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
 
@@ -1810,7 +1868,13 @@ def create_bot(settings: Settings) -> IDXStockBot:
                     inline=False,
                 )
             embed.set_footer(text=DISCLAIMER_TEXT)
-            await interaction.followup.send(embed=embed)
+            safety_view = StockActionView(
+                storage=bot.storage,
+                symbol=analysis.symbol,
+                build_analysis_embed_fn=build_analysis_embed,
+                period="6mo",
+            )
+            await interaction.followup.send(embed=embed, view=safety_view)
         except StockDataError as exc:
             await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
 
@@ -2002,7 +2066,7 @@ def create_bot(settings: Settings) -> IDXStockBot:
         embed.set_footer(
             text="Tips: USD/IDR naik berarti Rupiah melemah (biasanya tekanan bagi IHSG). " + DISCLAIMER_TEXT
         )
-        await interaction.followup.send(embed=embed)
+        await interaction.followup.send(embed=embed, view=MacroActionView())
 
     @bot.tree.command(
         name="berita",
