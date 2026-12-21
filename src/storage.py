@@ -54,6 +54,34 @@ class PaperPortfolio:
 
 
 @dataclass(frozen=True)
+class PaperOrder:
+    """Represents a simulated limit buy/sell order waiting for real market price."""
+
+    id: int
+    user_id: int
+    channel_id: int
+    symbol: str
+    side: str  # "BUY" or "SELL"
+    lots: int
+    limit_price: float
+    status: str  # "OPEN", "FILLED", "CANCELLED"
+    filled_price: float | None
+    created_at: str
+    filled_at: str | None
+
+
+@dataclass(frozen=True)
+class PaperDailySnapshot:
+    """End-of-day equity snapshot for a paper trading account."""
+
+    user_id: int
+    date_str: str
+    equity: float
+    cash: float
+    market_value: float
+
+
+@dataclass(frozen=True)
 class JournalEntry:
     """Represents a logged trade in the user's trading journal."""
 
@@ -138,7 +166,44 @@ class BotStorage:
                     user_id INTEGER PRIMARY KEY,
                     cash REAL NOT NULL,
                     initial_cash REAL NOT NULL,
+                    notify_channel_id INTEGER,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            # Safe migration for existing SQLite databases created before notify_channel_id
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(paper_accounts)").fetchall()
+            }
+            if "notify_channel_id" not in cols:
+                self._conn.execute("ALTER TABLE paper_accounts ADD COLUMN notify_channel_id INTEGER")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS paper_orders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    symbol TEXT NOT NULL,
+                    side TEXT NOT NULL CHECK(side IN ('BUY', 'SELL')),
+                    lots INTEGER NOT NULL,
+                    limit_price REAL NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('OPEN', 'FILLED', 'CANCELLED')) DEFAULT 'OPEN',
+                    filled_price REAL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    filled_at TIMESTAMP
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS paper_daily_snapshots (
+                    user_id INTEGER NOT NULL,
+                    date_str TEXT NOT NULL,
+                    equity REAL NOT NULL,
+                    cash REAL NOT NULL,
+                    market_value REAL NOT NULL,
+                    PRIMARY KEY (user_id, date_str)
                 )
                 """
             )
@@ -358,6 +423,8 @@ class BotStorage:
         with self._conn:
             self._conn.execute("DELETE FROM paper_positions WHERE user_id = ?", (user_id,))
             self._conn.execute("DELETE FROM paper_transactions WHERE user_id = ?", (user_id,))
+            self._conn.execute("DELETE FROM paper_orders WHERE user_id = ?", (user_id,))
+            self._conn.execute("DELETE FROM paper_daily_snapshots WHERE user_id = ?", (user_id,))
             self._conn.execute(
                 """
                 INSERT INTO paper_accounts (user_id, cash, initial_cash, updated_at)
@@ -369,6 +436,241 @@ class BotStorage:
                 """,
                 (user_id, modal, modal),
             )
+
+    def set_paper_notify_channel(self, user_id: int, channel_id: int | None) -> None:
+        """Save the channel used for EOD paper trading summaries."""
+        if channel_id is None or channel_id <= 0:
+            return
+        with self._conn:
+            self._ensure_paper_account(user_id)
+            self._conn.execute(
+                "UPDATE paper_accounts SET notify_channel_id = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+                (channel_id, user_id),
+            )
+
+    def get_active_paper_accounts(self) -> list[tuple[int, int | None]]:
+        """Return all paper trading accounts (user_id, notify_channel_id)."""
+        rows = self._conn.execute(
+            "SELECT user_id, notify_channel_id FROM paper_accounts ORDER BY user_id ASC"
+        ).fetchall()
+        return [
+            (int(r["user_id"]), int(r["notify_channel_id"]) if r["notify_channel_id"] is not None else None)
+            for r in rows
+        ]
+
+    # --- Paper Limit Orders ---
+    @staticmethod
+    def _row_to_order(r: sqlite3.Row) -> PaperOrder:
+        return PaperOrder(
+            id=int(r["id"]),
+            user_id=int(r["user_id"]),
+            channel_id=int(r["channel_id"]),
+            symbol=str(r["symbol"]),
+            side=str(r["side"]),
+            lots=int(r["lots"]),
+            limit_price=float(r["limit_price"]),
+            status=str(r["status"]),
+            filled_price=float(r["filled_price"]) if r["filled_price"] is not None else None,
+            created_at=str(r["created_at"]),
+            filled_at=str(r["filled_at"]) if r["filled_at"] is not None else None,
+        )
+
+    def place_limit_order(
+        self,
+        user_id: int,
+        channel_id: int,
+        symbol: str,
+        side: str,
+        lots: int,
+        limit_price: float,
+        buy_fee_pct: float = 0.15,
+    ) -> PaperOrder:
+        """Create an OPEN limit order (BUY or SELL) tracked against live market prices."""
+        norm_side = side.strip().upper()
+        if norm_side not in {"BUY", "SELL"}:
+            raise ValueError("Sisi order harus BUY atau SELL.")
+        if lots <= 0:
+            raise ValueError("Jumlah lot harus lebih besar dari 0.")
+        if limit_price <= 0:
+            raise ValueError("Harga limit harus lebih besar dari 0.")
+
+        with self._conn:
+            cash, _ = self._ensure_paper_account(user_id)
+            if norm_side == "BUY":
+                est_cost = lots * 100 * limit_price * (1.0 + buy_fee_pct / 100.0)
+                if est_cost > cash:
+                    raise ValueError(
+                        f"Saldo virtual tidak cukup untuk limit buy. "
+                        f"Estimasi butuh Rp {est_cost:,.0f}, tersedia Rp {cash:,.0f}."
+                    )
+            else:
+                pos = self._conn.execute(
+                    "SELECT lots FROM paper_positions WHERE user_id = ? AND symbol = ?",
+                    (user_id, symbol),
+                ).fetchone()
+                owned = int(pos["lots"]) if pos is not None else 0
+                if owned < lots:
+                    raise ValueError(
+                        f"Lot tidak mencukupi untuk limit sell. "
+                        f"Anda memiliki {owned} lot {symbol}, ingin menjual {lots} lot."
+                    )
+
+            cur = self._conn.execute(
+                """
+                INSERT INTO paper_orders (user_id, channel_id, symbol, side, lots, limit_price, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'OPEN')
+                """,
+                (user_id, channel_id, symbol, norm_side, lots, limit_price),
+            )
+            order_id = int(cur.lastrowid)
+            if channel_id > 0:
+                self._conn.execute(
+                    "UPDATE paper_accounts SET notify_channel_id = ? WHERE user_id = ?",
+                    (channel_id, user_id),
+                )
+            row = self._conn.execute("SELECT * FROM paper_orders WHERE id = ?", (order_id,)).fetchone()
+            return self._row_to_order(row)
+
+    def get_user_orders(
+        self,
+        user_id: int,
+        status: str | None = "OPEN",
+        limit: int = 20,
+    ) -> list[PaperOrder]:
+        """Return limit orders for a user, optionally filtered by status."""
+        if status is None:
+            rows = self._conn.execute(
+                "SELECT * FROM paper_orders WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM paper_orders WHERE user_id = ? AND status = ? ORDER BY id DESC LIMIT ?",
+                (user_id, status.upper(), limit),
+            ).fetchall()
+        return [self._row_to_order(r) for r in rows]
+
+    def get_open_orders(self) -> list[PaperOrder]:
+        """Return all OPEN limit orders across all users."""
+        rows = self._conn.execute(
+            "SELECT * FROM paper_orders WHERE status = 'OPEN' ORDER BY id ASC"
+        ).fetchall()
+        return [self._row_to_order(r) for r in rows]
+
+    def cancel_limit_order(self, order_id: int, user_id: int) -> bool:
+        """Cancel an OPEN limit order owned by user_id."""
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                UPDATE paper_orders
+                SET status = 'CANCELLED'
+                WHERE id = ? AND user_id = ? AND status = 'OPEN'
+                """,
+                (order_id, user_id),
+            )
+            return cur.rowcount > 0
+
+    def match_limit_orders(
+        self,
+        prices: dict[str, float],
+    ) -> list[tuple[PaperOrder, PaperTransaction | None, str | None]]:
+        """Match all OPEN limit orders against live market prices.
+
+        BUY triggers when market price <= limit_price (fills at min(price, limit_price)).
+        SELL triggers when market price >= limit_price (fills at max(price, limit_price)).
+        Returns list of (updated_order, executed_tx_or_None, error_msg_or_None).
+        """
+        open_orders = self.get_open_orders()
+        outcomes: list[tuple[PaperOrder, PaperTransaction | None, str | None]] = []
+
+        for order in open_orders:
+            mkt_price = prices.get(order.symbol)
+            if mkt_price is None or mkt_price <= 0:
+                continue
+
+            triggered = (
+                (order.side == "BUY" and mkt_price <= order.limit_price)
+                or (order.side == "SELL" and mkt_price >= order.limit_price)
+            )
+            if not triggered:
+                continue
+
+            exec_price = (
+                min(mkt_price, order.limit_price)
+                if order.side == "BUY"
+                else max(mkt_price, order.limit_price)
+            )
+            try:
+                if order.side == "BUY":
+                    tx = self.paper_buy(order.user_id, order.symbol, order.lots, exec_price)
+                else:
+                    tx = self.paper_sell(order.user_id, order.symbol, order.lots, exec_price)
+                with self._conn:
+                    self._conn.execute(
+                        """
+                        UPDATE paper_orders
+                        SET status = 'FILLED', filled_price = ?, filled_at = CURRENT_TIMESTAMP
+                        WHERE id = ?
+                        """,
+                        (exec_price, order.id),
+                    )
+                    row = self._conn.execute("SELECT * FROM paper_orders WHERE id = ?", (order.id,)).fetchone()
+                outcomes.append((self._row_to_order(row), tx, None))
+            except ValueError as exc:
+                with self._conn:
+                    self._conn.execute(
+                        "UPDATE paper_orders SET status = 'CANCELLED' WHERE id = ?",
+                        (order.id,),
+                    )
+                    row = self._conn.execute("SELECT * FROM paper_orders WHERE id = ?", (order.id,)).fetchone()
+                outcomes.append((self._row_to_order(row), None, str(exc)))
+
+        return outcomes
+
+    # --- Paper Daily Snapshots ---
+    def save_daily_snapshot(
+        self,
+        user_id: int,
+        date_str: str,
+        equity: float,
+        cash: float,
+        market_value: float,
+    ) -> None:
+        """Persist or update an end-of-day equity snapshot."""
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO paper_daily_snapshots (user_id, date_str, equity, cash, market_value)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, date_str) DO UPDATE SET
+                    equity = excluded.equity,
+                    cash = excluded.cash,
+                    market_value = excluded.market_value
+                """,
+                (user_id, date_str, equity, cash, market_value),
+            )
+
+    def get_previous_snapshot(self, user_id: int, before_date_str: str) -> PaperDailySnapshot | None:
+        """Return the most recent equity snapshot strictly before before_date_str."""
+        row = self._conn.execute(
+            """
+            SELECT user_id, date_str, equity, cash, market_value
+            FROM paper_daily_snapshots
+            WHERE user_id = ? AND date_str < ?
+            ORDER BY date_str DESC
+            LIMIT 1
+            """,
+            (user_id, before_date_str),
+        ).fetchone()
+        if row is None:
+            return None
+        return PaperDailySnapshot(
+            user_id=int(row["user_id"]),
+            date_str=str(row["date_str"]),
+            equity=float(row["equity"]),
+            cash=float(row["cash"]),
+            market_value=float(row["market_value"]),
+        )
 
     def paper_buy(
         self,

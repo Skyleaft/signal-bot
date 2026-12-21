@@ -160,3 +160,78 @@ def test_trading_journal_storage() -> None:
         assert len(storage.get_journal_entries(1)) == 1
     finally:
         storage.close()
+
+
+def test_paper_limit_orders_and_snapshots() -> None:
+    storage = BotStorage(":memory:")
+    try:
+        storage.reset_paper_account(10, modal=10_000_000)
+
+        # Limit BUY @ 1000 for 10 lots (~1M)
+        o_buy = storage.place_limit_order(10, 999, "TLKM.JK", "BUY", lots=10, limit_price=1000.0)
+        assert o_buy.status == "OPEN"
+
+        # Market price above limit -> no fill
+        assert storage.match_limit_orders({"TLKM.JK": 1050.0}) == []
+        assert len(storage.get_open_orders()) == 1
+
+        # Market price drops below limit -> fills at better price (980)
+        outcomes = storage.match_limit_orders({"TLKM.JK": 980.0})
+        assert len(outcomes) == 1
+        filled_order, tx, err = outcomes[0]
+        assert err is None
+        assert filled_order.status == "FILLED"
+        assert filled_order.filled_price == 980.0
+        assert tx is not None and tx.side == "BUY"
+
+        # Cannot place limit sell for more lots than owned
+        with pytest.raises(ValueError):
+            storage.place_limit_order(10, 999, "TLKM.JK", "SELL", lots=20, limit_price=1200.0)
+
+        # Limit SELL @ 1100 for 10 lots
+        o_sell = storage.place_limit_order(10, 999, "TLKM.JK", "SELL", lots=10, limit_price=1100.0)
+        assert storage.match_limit_orders({"TLKM.JK": 1050.0}) == []
+
+        sell_outcomes = storage.match_limit_orders({"TLKM.JK": 1120.0})
+        assert len(sell_outcomes) == 1
+        s_order, s_tx, s_err = sell_outcomes[0]
+        assert s_err is None
+        assert s_order.status == "FILLED"
+        assert s_order.filled_price == 1120.0
+        assert s_tx is not None and s_tx.realized_pnl is not None and s_tx.realized_pnl > 0
+
+        # Cancel an open order
+        o_cancel = storage.place_limit_order(10, 999, "BBRI.JK", "BUY", lots=2, limit_price=4000.0)
+        assert storage.cancel_limit_order(o_cancel.id, 10) is True
+        assert storage.cancel_limit_order(o_cancel.id, 10) is False
+
+        # Daily snapshots
+        storage.save_daily_snapshot(10, "2026-12-20", equity=10_000_000, cash=10_000_000, market_value=0)
+        storage.save_daily_snapshot(10, "2026-12-21", equity=10_140_000, cash=10_140_000, market_value=0)
+        prev = storage.get_previous_snapshot(10, "2026-12-21")
+        assert prev is not None and prev.date_str == "2026-12-20"
+        assert prev.equity == 10_000_000
+    finally:
+        storage.close()
+
+
+def test_is_idx_market_hours() -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from src.bot import is_idx_market_hours
+
+    wib = ZoneInfo("Asia/Jakarta")
+    # Monday morning session -> open
+    assert is_idx_market_hours(datetime(2026, 12, 21, 9, 30, tzinfo=wib)) is True
+    # Monday lunch break -> closed
+    assert is_idx_market_hours(datetime(2026, 12, 21, 12, 30, tzinfo=wib)) is False
+    # Monday afternoon session -> open
+    assert is_idx_market_hours(datetime(2026, 12, 21, 15, 0, tzinfo=wib)) is True
+    # Monday night -> closed
+    assert is_idx_market_hours(datetime(2026, 12, 21, 20, 0, tzinfo=wib)) is False
+    # Friday prayer break -> closed
+    assert is_idx_market_hours(datetime(2026, 12, 25, 12, 15, tzinfo=wib)) is False
+    # Friday afternoon session -> open
+    assert is_idx_market_hours(datetime(2026, 12, 25, 14, 15, tzinfo=wib)) is True
+    # Saturday -> closed
+    assert is_idx_market_hours(datetime(2026, 12, 26, 10, 0, tzinfo=wib)) is False
