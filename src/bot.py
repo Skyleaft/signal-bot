@@ -14,6 +14,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from src.analyzer import (
+    BSJPCandidate,
     StockAnalysis,
     StockDataError,
     analyze_stock,
@@ -24,6 +25,7 @@ from src.analyzer import (
     fetch_latest_prices,
     find_stocks_in_price_range,
     normalize_idx_ticker,
+    screen_bsjp,
 )
 from src.chart import generate_analysis_chart
 from src.config import DISCLAIMER_TEXT, IDX_CATEGORIES, IDX_STOCK_UNIVERSE, Settings
@@ -132,6 +134,69 @@ def build_analysis_embed(analysis: StockAnalysis) -> discord.Embed:
     return embed
 
 
+def _bsjp_badge(status: str) -> str:
+    if status == "LAYAK BSJP":
+        return "🟢"
+    if status == "PANTAU":
+        return "🟡"
+    return "🔴"
+
+
+def build_bsjp_embed(
+    candidates: list[BSJPCandidate],
+    kategori: str,
+    min_score: int,
+    total_scanned: int,
+    title_prefix: str = "🌅 Screener BSJP (Beli Sore Jual Pagi)",
+) -> discord.Embed:
+    """Build a Discord Embed summarizing BSJP screening candidates."""
+    if not candidates:
+        embed = discord.Embed(
+            title=f"{title_prefix} — {kategori.upper()}",
+            description=(
+                f"Belum ada saham yang memenuhi kriteria BSJP (skor ≥ `{min_score}/10`) "
+                f"dari `{total_scanned}` saham yang dipindai."
+            ),
+            color=discord.Color.gold(),
+        )
+        embed.set_footer(text="Waktu ideal entry BSJP: 15:30–15:50 WIB | Exit pagi: 09:00–09:30 WIB. " + DISCLAIMER_TEXT)
+        return embed
+
+    lines: list[str] = []
+    for c in candidates:
+        badge = _bsjp_badge(c.status)
+        lines.append(
+            f"{badge} **{c.display_symbol}** (`{c.bsjp_score}/{c.max_bsjp_score}` • {c.status})\n"
+            f"   Harga **{_fmt_price(c.entry_price)}** (`{c.change_pct:+.2f}%`) | "
+            f"Close/High `{c.close_position_pct:.0f}%` | Vol `{c.volume_ratio:.1f}x`\n"
+            f"   TP **{_fmt_price(c.tp_price)}** (`{c.tp_pct:+.1f}%`) | "
+            f"SL **{_fmt_price(c.sl_price)}** (`{c.sl_pct:+.1f}%`) | R:R `1:{c.risk_reward:.2f}`"
+        )
+
+    has_layak = any(c.status == "LAYAK BSJP" for c in candidates)
+    embed = discord.Embed(
+        title=f"{title_prefix} — {kategori.upper()}",
+        description="\n\n".join(lines),
+        color=discord.Color.green() if has_layak else discord.Color.gold(),
+    )
+
+    top = candidates[0]
+    if top.signals:
+        embed.add_field(
+            name=f"⭐ Alasan Kandidat Teratas ({top.display_symbol})",
+            value="\n".join(f"• {s}" for s in top.signals[:5]),
+            inline=False,
+        )
+
+    embed.set_footer(
+        text=(
+            f"Dipindai: {total_scanned} saham | Entry ideal: 15:30–15:50 WIB | Exit pagi: 09:00–09:30 WIB. "
+            + DISCLAIMER_TEXT
+        )
+    )
+    return embed
+
+
 class IDXStockBot(commands.Bot):
     """Discord bot with slash commands and background alerts for Indonesian stocks."""
 
@@ -206,13 +271,13 @@ class IDXStockBot(commands.Bot):
 
     @tasks.loop(minutes=1)
     async def daily_summary_loop(self) -> None:
-        """Send scheduled daily IDX summary at 09:05 and 16:15 WIB on weekdays."""
+        """Send scheduled daily IDX summary at 09:05, 15:35 (BSJP), and 16:15 WIB on weekdays."""
         now = datetime.now(JAKARTA_TZ)
         if now.weekday() >= 5:  # Saturday / Sunday
             return
 
         hhmm = now.strftime("%H:%M")
-        if hhmm not in {"09:05", "16:15"}:
+        if hhmm not in {"09:05", "15:35", "16:15"}:
             return
 
         slot_key = f"{now.strftime('%Y-%m-%d')}_{hhmm}"
@@ -222,6 +287,31 @@ class IDXStockBot(commands.Bot):
 
         channels = self.storage.get_daily_channels()
         if not channels:
+            return
+
+        if hhmm == "15:35":
+            try:
+                candidates, total_scanned = await asyncio.to_thread(
+                    screen_bsjp, None, None, None, 5, 5, "3mo"
+                )
+            except Exception:
+                logger.warning("Gagal menjalankan screener BSJP terjadwal.")
+                return
+
+            embed = build_bsjp_embed(
+                candidates=candidates,
+                kategori="SEMUA",
+                min_score=5,
+                total_scanned=total_scanned,
+                title_prefix="🌅 Sinyal BSJP Sore (15:35 WIB)",
+            )
+            for ch_id in channels:
+                channel = self.get_channel(ch_id)
+                if isinstance(channel, discord.abc.Messageable):
+                    try:
+                        await channel.send(embed=embed)
+                    except Exception:
+                        logger.warning("Gagal mengirim sinyal BSJP ke channel %s", ch_id)
             return
 
         tickers = ["IHSG", *IDX_CATEGORIES["bluechip"][:6]]
@@ -465,6 +555,61 @@ def create_bot(settings: Settings) -> IDXStockBot:
         )
         embed.set_footer(text=DISCLAIMER_TEXT)
         await interaction.followup.send(embed=embed)
+
+    @bot.tree.command(
+        name="bsjp",
+        description="Screener BSJP (Beli Sore Jual Pagi) — cari saham momentum penutupan untuk swing semalam",
+    )
+    @app_commands.describe(
+        kategori="Kategori saham BEI yang dipindai (default: semua)",
+        harga_min="Opsional: filter harga minimum (Rp)",
+        harga_max="Opsional: filter harga maksimum (Rp)",
+        skor_min="Skor minimum BSJP dari 10 (default: 5)",
+        tampilkan_chart="Tampilkan grafik teknikal kandidat teratas (default: True)",
+    )
+    async def bsjp_cmd(
+        interaction: discord.Interaction,
+        kategori: Literal["semua", "bluechip", "perbankan", "energi", "telko_tech", "konsumer"] = "semua",
+        harga_min: app_commands.Range[int, 1, 1000000] | None = None,
+        harga_max: app_commands.Range[int, 1, 1000000] | None = None,
+        skor_min: Literal[4, 5, 6, 7] = 5,
+        tampilkan_chart: bool = True,
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+        try:
+            symbols = IDX_CATEGORIES.get(kategori) if kategori != "semua" else None
+            candidates, total_scanned = await asyncio.to_thread(
+                screen_bsjp,
+                symbols,
+                float(harga_min) if harga_min is not None else None,
+                float(harga_max) if harga_max is not None else None,
+                skor_min,
+                8,
+                "3mo",
+            )
+            embed = build_bsjp_embed(
+                candidates=candidates,
+                kategori=kategori,
+                min_score=skor_min,
+                total_scanned=total_scanned,
+            )
+
+            if tampilkan_chart and candidates and candidates[0].analysis is not None:
+                top_analysis = candidates[0].analysis
+                chart_buf = await asyncio.to_thread(generate_analysis_chart, top_analysis)
+                if chart_buf is not None:
+                    filename = f"{top_analysis.display_symbol}_bsjp.png"
+                    file = discord.File(chart_buf, filename=filename)
+                    embed.set_image(url=f"attachment://{filename}")
+                    await interaction.followup.send(embed=embed, file=file)
+                    return
+
+            await interaction.followup.send(embed=embed)
+        except StockDataError as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+        except Exception as exc:
+            logger.exception("Error saat menjalankan /bsjp")
+            await interaction.followup.send(f"❌ Terjadi kesalahan saat memindai BSJP: {exc}", ephemeral=True)
 
     @bot.tree.command(name="bandingkan", description="Bandingkan dua saham Indonesia secara berdampingan")
     @app_commands.describe(
@@ -756,7 +901,7 @@ def create_bot(settings: Settings) -> IDXStockBot:
 
     @bot.tree.command(
         name="jadwal_harian",
-        description="Atur channel untuk ringkasan pasar BEI otomatis (09:05 & 16:15 WIB)",
+        description="Atur channel untuk ringkasan pasar BEI & BSJP otomatis (09:05, 15:35, 16:15 WIB)",
     )
     @app_commands.describe(
         aktif="Aktifkan (True) atau nonaktifkan (False) ringkasan harian",
@@ -779,7 +924,7 @@ def create_bot(settings: Settings) -> IDXStockBot:
         target_channel_id = channel.id if channel else interaction.channel_id
         bot.storage.set_daily_channel(interaction.guild_id, target_channel_id)
         await interaction.response.send_message(
-            f"✅ Ringkasan pasar BEI otomatis (09:05 & 16:15 WIB) akan dikirim ke <#{target_channel_id}>."
+            f"✅ Ringkasan pasar BEI otomatis (09:05, **15:35 BSJP**, & 16:15 WIB) akan dikirim ke <#{target_channel_id}>."
         )
 
     @bot.tree.command(name="bantuan", description="Panduan penggunaan bot analisis saham BEI")
@@ -795,12 +940,13 @@ def create_bot(settings: Settings) -> IDXStockBot:
                 "• `/analisis <kode_saham> [periode]` — Analisis lengkap (RSI, MFI, OBV, MA Cross 9/26) + chart + TP/SL\n"
                 "• `/cari_harga <min> <max> [filter]` — Cari saham di rentang harga + analisisnya\n"
                 "• `/screener <kategori> [filter]` — Scan sinyal per sektor (`buy_only`, `oversold`, `volume_tinggi`, dll.)\n"
+                "• `/bsjp [kategori] [harga_min] [harga_max] [skor_min]` — Screener BSJP (Beli Sore Jual Pagi) + TP/SL ketat\n"
                 "• `/bandingkan <saham1> <saham2>` — Bandingkan 2 saham secara berdampingan\n"
                 "• `/kalkulator_lot <modal> <risiko%> <saham>` — Hitung jumlah lot BEI sesuai manajemen risiko\n"
                 "• `/backtest <kode_saham> [periode]` — Uji win rate strategi MA Cross 9/26 + RSI\n"
                 "• `/watchlist tambah|hapus|cek` — Kelola daftar pantauan saham Anda\n"
                 "• `/alert_tambah|alert_daftar|alert_hapus` — Notifikasi harga otomatis\n"
-                "• `/jadwal_harian` — Ringkasan pasar otomatis 09:05 & 16:15 WIB\n"
+                "• `/jadwal_harian` — Ringkasan pasar otomatis 09:05, 15:35 (BSJP), & 16:15 WIB\n"
                 "• `/ihsg` — Ringkasan IHSG & saham blue chip utama"
             ),
             inline=False,

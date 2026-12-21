@@ -769,3 +769,283 @@ def backtest_stock(raw_ticker: str, period: str = "2y") -> BacktestResult:
         raise StockDataError(f"Data historis untuk `{symbol}` tidak ditemukan.")
 
     return run_backtest(df=df, symbol=symbol, period=period)
+
+
+@dataclass
+class BSJPCandidate:
+    """Screening result for BSJP (Beli Sore Jual Pagi) overnight momentum strategy."""
+
+    symbol: str
+    display_symbol: str
+    company_name: str
+    last_price: float
+    prev_close: float
+    change_pct: float
+    volume: int
+    avg_volume_20: float
+    volume_ratio: float
+    close_position_pct: float
+    rsi_14: float | None
+    mfi_14: float | None
+    obv_trend: str
+    ma_cross_status: str
+    entry_price: float
+    tp_price: float
+    tp_pct: float
+    sl_price: float
+    sl_pct: float
+    risk_reward: float
+    bsjp_score: int
+    max_bsjp_score: int
+    status: str  # "LAYAK BSJP", "PANTAU", "HINDARI"
+    signals: list[str] = field(default_factory=list)
+    analysis: StockAnalysis | None = None
+
+
+def evaluate_bsjp(
+    df: pd.DataFrame,
+    symbol: str,
+    info: dict[str, Any] | None = None,
+) -> BSJPCandidate:
+    """Evaluate a stock OHLCV DataFrame for BSJP (Beli Sore Jual Pagi) suitability."""
+    analysis = evaluate_signal(df=df, symbol=symbol, info=info)
+    data = analysis.history
+    assert data is not None and not data.empty
+
+    latest = data.iloc[-1]
+    prev = data.iloc[-2] if len(data) >= 2 else latest
+
+    high = float(latest["High"])
+    low = float(latest["Low"])
+    close = float(latest["Close"])
+    prev_close = float(prev["Close"])
+    change_pct = analysis.change_pct
+
+    # Position of close inside daily candle range (100% = closed at High)
+    candle_range = high - low
+    if candle_range > 0:
+        close_pos = max(0.0, min(1.0, (close - low) / candle_range))
+    else:
+        close_pos = 1.0 if close >= prev_close else 0.0
+    close_pos_pct = close_pos * 100.0
+
+    vol_ratio = (analysis.volume / analysis.avg_volume_20) if analysis.avg_volume_20 > 0 else 0.0
+
+    score = 0
+    max_score = 10
+    signals: list[str] = []
+
+    # 1. Daily gain in healthy momentum zone (green candle, not too flat, not overextended near ARA)
+    if 1.0 <= change_pct <= 7.0:
+        score += 2
+        signals.append(f"Penguatan sehat ({change_pct:+.2f}%).")
+    elif 0.3 <= change_pct < 1.0:
+        score += 1
+        signals.append(f"Ditutup hijau tipis ({change_pct:+.2f}%).")
+    elif 7.0 < change_pct <= 12.0:
+        score += 1
+        signals.append(f"Kenaikan agresif ({change_pct:+.2f}%), waspadai profit taking pagi.")
+    elif change_pct > 12.0:
+        signals.append(f"Lonjakan tinggi ({change_pct:+.2f}%), rawan guyur/profit taking pagi.")
+    else:
+        signals.append(f"Candle belum menguat ({change_pct:+.2f}%).")
+
+    # 2. Close near High (strong buyer conviction into market close)
+    if close_pos >= 0.80:
+        score += 2
+        signals.append(f"Close kuat dekat High ({close_pos_pct:.0f}% range).")
+    elif close_pos >= 0.65:
+        score += 1
+        signals.append(f"Close cukup kuat ({close_pos_pct:.0f}% range).")
+    else:
+        signals.append(f"Upper shadow panjang (close {close_pos_pct:.0f}% range).")
+
+    # 3. Volume confirmation (spike vs 20-day average)
+    if vol_ratio >= 1.5:
+        score += 2
+        signals.append(f"Lonjakan volume kuat ({vol_ratio:.1f}x rata-rata 20H).")
+    elif vol_ratio >= 1.15:
+        score += 1
+        signals.append(f"Volume di atas rata-rata ({vol_ratio:.1f}x).")
+    else:
+        signals.append(f"Volume relatif sepi ({vol_ratio:.1f}x).")
+
+    # 4. Short-term trend & MA alignment
+    if analysis.ma_9 is not None and close > analysis.ma_9:
+        if analysis.ma_26 is not None and analysis.ma_9 > analysis.ma_26:
+            score += 2
+            signals.append("Tren pendek bullish (Harga > MA9 > MA26).")
+        else:
+            score += 1
+            signals.append("Harga berada di atas MA9.")
+    else:
+        signals.append("Harga masih di bawah MA9.")
+
+    # 5. Momentum & Accumulation (RSI, MACD, OBV)
+    rsi = analysis.rsi_14
+    macd_hist = analysis.macd_hist
+    prev_macd_hist = _safe_float(prev.get("MACD_HIST"))
+    macd_improving = (
+        macd_hist is not None
+        and (macd_hist > 0 or (prev_macd_hist is not None and macd_hist > prev_macd_hist))
+    )
+    rsi_healthy = rsi is not None and 45.0 <= rsi <= 72.0
+
+    if rsi_healthy and macd_improving:
+        score += 1
+        signals.append(f"Momentum mendukung (RSI {rsi:.1f}, MACD membaik).")
+    elif rsi is not None and rsi > 78.0:
+        signals.append(f"RSI jenuh beli ({rsi:.1f}), risiko koreksi pagi.")
+
+    if analysis.obv_trend == "Akumulasi":
+        score += 1
+        signals.append("OBV menunjukkan akumulasi.")
+
+    # Determine BSJP status
+    if score >= 7 and change_pct > 0 and close_pos >= 0.65:
+        status = "LAYAK BSJP"
+    elif score >= 5 and change_pct > 0:
+        status = "PANTAU"
+    else:
+        status = "HINDARI"
+
+    # Tight overnight TP / SL levels rounded to IDX tick size
+    atr = analysis.atr_14 or (close * 0.025)
+    entry_price = round_idx_tick(close) if symbol.endswith(".JK") else close
+
+    raw_tp = max(entry_price * 1.03, entry_price + 0.8 * atr)
+    raw_tp = min(raw_tp, entry_price * 1.06)
+    raw_sl = max(entry_price * 0.96, min(entry_price * 0.985, entry_price - 0.8 * atr))
+
+    if symbol.endswith(".JK"):
+        tp_price = round_idx_tick(raw_tp)
+        sl_price = round_idx_tick(raw_sl)
+        if tp_price <= entry_price:
+            tp_price = round_idx_tick(entry_price * 1.03)
+        if sl_price >= entry_price:
+            sl_price = round_idx_tick(entry_price * 0.97)
+    else:
+        tp_price = raw_tp
+        sl_price = raw_sl
+
+    tp_pct = ((tp_price - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
+    sl_pct = ((sl_price - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
+    risk_per_share = max(0.01, entry_price - sl_price)
+    reward_per_share = max(0.0, tp_price - entry_price)
+    rr_ratio = reward_per_share / risk_per_share
+
+    code = display_ticker(symbol)
+    company_name = (
+        (info or {}).get("longName")
+        or (info or {}).get("shortName")
+        or IDX_STOCK_UNIVERSE.get(code)
+        or code
+    )
+    analysis.company_name = str(company_name)
+
+    return BSJPCandidate(
+        symbol=symbol,
+        display_symbol=code,
+        company_name=str(company_name),
+        last_price=close,
+        prev_close=prev_close,
+        change_pct=change_pct,
+        volume=analysis.volume,
+        avg_volume_20=analysis.avg_volume_20,
+        volume_ratio=vol_ratio,
+        close_position_pct=close_pos_pct,
+        rsi_14=analysis.rsi_14,
+        mfi_14=analysis.mfi_14,
+        obv_trend=analysis.obv_trend,
+        ma_cross_status=analysis.ma_cross_status,
+        entry_price=entry_price,
+        tp_price=tp_price,
+        tp_pct=tp_pct,
+        sl_price=sl_price,
+        sl_pct=sl_pct,
+        risk_reward=rr_ratio,
+        bsjp_score=score,
+        max_bsjp_score=max_score,
+        status=status,
+        signals=signals,
+        analysis=analysis,
+    )
+
+
+def screen_bsjp(
+    symbols: list[str] | None = None,
+    min_price: float | None = None,
+    max_price: float | None = None,
+    min_score: int = 5,
+    limit: int = 10,
+    period: str = "3mo",
+) -> tuple[list[BSJPCandidate], int]:
+    """Batch-screen IDX stocks for BSJP (Beli Sore Jual Pagi) candidates.
+
+    Returns (top_candidates, total_scanned).
+    """
+    if min_price is not None and max_price is not None and min_price > max_price:
+        raise StockDataError("Harga minimum tidak boleh lebih besar dari harga maksimum.")
+
+    target_symbols = (
+        [normalize_idx_ticker(s) for s in symbols]
+        if symbols
+        else [f"{code}.JK" for code in IDX_STOCK_UNIVERSE if code != "IHSG"]
+    )
+    if not target_symbols:
+        return [], 0
+
+    try:
+        batch_df = yf.download(
+            tickers=target_symbols,
+            period=period,
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=True,
+            threads=True,
+            progress=False,
+        )
+    except Exception as exc:
+        logger.exception("Gagal mengambil data batch untuk screener BSJP")
+        raise StockDataError(f"Gagal memindai saham BSJP: {exc}") from exc
+
+    if batch_df is None or batch_df.empty:
+        raise StockDataError("Data pasar BEI sementara tidak tersedia.")
+
+    is_multi = isinstance(batch_df.columns, pd.MultiIndex)
+    scanned = 0
+    candidates: list[BSJPCandidate] = []
+
+    for sym in target_symbols:
+        try:
+            if is_multi:
+                if sym not in batch_df.columns.get_level_values(0):
+                    continue
+                stock_df = batch_df[sym].dropna(subset=["Close", "High", "Low"])
+            else:
+                stock_df = batch_df.dropna(subset=["Close", "High", "Low"])
+
+            if stock_df is None or len(stock_df) < 20:
+                continue
+
+            last_close = _safe_float(stock_df["Close"].iloc[-1])
+            if last_close is None or last_close <= 0:
+                continue
+            if min_price is not None and last_close < min_price:
+                continue
+            if max_price is not None and last_close > max_price:
+                continue
+
+            scanned += 1
+            cand = evaluate_bsjp(df=stock_df, symbol=sym)
+            if cand.bsjp_score >= min_score and cand.change_pct > 0:
+                candidates.append(cand)
+        except Exception:
+            logger.debug("Melewati %s pada screener BSJP karena data tidak mencukupi.", sym)
+            continue
+
+    candidates.sort(
+        key=lambda c: (c.bsjp_score, c.close_position_pct, c.volume_ratio),
+        reverse=True,
+    )
+    return candidates[:limit], scanned
