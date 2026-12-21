@@ -27,9 +27,19 @@ from src.analyzer import (
     normalize_idx_ticker,
     screen_bsjp,
 )
+from src.beginner import (
+    IDX_GLOSSARY,
+    build_plain_summary,
+    calculate_avg_down,
+    calculate_fee_and_bep,
+    evaluate_safety_check,
+    fetch_dividend_info,
+    fetch_stock_news,
+    lookup_glossary,
+)
 from src.chart import generate_analysis_chart
 from src.config import DISCLAIMER_TEXT, IDX_CATEGORIES, IDX_STOCK_UNIVERSE, Settings
-from src.storage import BotStorage
+from src.storage import BotStorage, DEFAULT_PAPER_CASH
 
 logging.basicConfig(
     level=logging.INFO,
@@ -75,7 +85,8 @@ def build_analysis_embed(analysis: StockAnalysis) -> discord.Embed:
         description=(
             f"**Rekomendasi:** `{analysis.recommendation}` "
             f"(Skor: `{analysis.score:+d}/{analysis.max_score}` | Keyakinan: `{analysis.confidence_pct}%`)\n"
-            f"**Sektor:** {analysis.sector}"
+            f"**Sektor:** {analysis.sector}\n\n"
+            f"💡 **Ringkasan Pemula:** {build_plain_summary(analysis)}"
         ),
         color=color,
     )
@@ -369,6 +380,315 @@ async def ticker_autocomplete(
     return choices
 
 
+async def glossary_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    """Provide autocomplete suggestions for IDX trading glossary terms."""
+    q = current.strip().lower()
+    choices: list[app_commands.Choice[str]] = []
+    for key, (title, _) in IDX_GLOSSARY.items():
+        if not q or q in key.lower() or q in title.lower():
+            choices.append(app_commands.Choice(name=title[:100], value=key))
+            if len(choices) >= 25:
+                break
+    return choices
+
+
+class SimulasiGroup(app_commands.Group):
+    """Slash command group for virtual IDX paper trading."""
+
+    def __init__(self, storage: BotStorage) -> None:
+        super().__init__(name="simulasi", description="Paper trading saham BEI dengan modal virtual (tanpa risiko)")
+        self.storage = storage
+
+    @app_commands.command(name="beli", description="Beli saham virtual (1 lot = 100 lembar, termasuk fee beli 0.15%)")
+    @app_commands.describe(
+        kode_saham="Kode saham BEI (contoh: BBCA)",
+        lot="Jumlah lot yang ingin dibeli",
+        harga="Opsional: harga beli custom (kosongkan untuk pakai harga pasar terbaru)",
+    )
+    @app_commands.autocomplete(kode_saham=ticker_autocomplete)
+    async def beli(
+        self,
+        interaction: discord.Interaction,
+        kode_saham: str,
+        lot: app_commands.Range[int, 1, 100000],
+        harga: app_commands.Range[int, 1, 1000000] | None = None,
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+        try:
+            symbol = normalize_idx_ticker(kode_saham)
+            if harga is not None:
+                exec_price = float(harga)
+            else:
+                prices = await asyncio.to_thread(fetch_latest_prices, [symbol])
+                exec_price = prices.get(symbol, 0.0)
+                if exec_price <= 0:
+                    await interaction.followup.send(f"⚠️ Harga pasar untuk `{symbol}` tidak ditemukan.", ephemeral=True)
+                    return
+
+            tx = self.storage.paper_buy(interaction.user.id, symbol, int(lot), exec_price)
+            pf = self.storage.get_paper_portfolio(interaction.user.id)
+            code = display_ticker(symbol)
+            embed = discord.Embed(
+                title=f"🟢 Simulasi Beli Berhasil — {code}",
+                description=(
+                    f"**Jumlah:** `{tx.lots:,} lot` ({tx.lots * 100:,} lembar)\n"
+                    f"**Harga:** {_fmt_price(tx.price)}\n"
+                    f"**Fee Beli (0,15%):** Rp {tx.fee:,.0f}\n"
+                    f"**Total Bayar:** Rp {tx.total:,.0f}\n"
+                    f"**Sisa Saldo Virtual:** Rp {pf.cash:,.0f}"
+                ),
+                color=discord.Color.green(),
+            )
+            embed.set_footer(text="Mode Simulasi (Paper Trading) — bukan transaksi uang asli.")
+            await interaction.followup.send(embed=embed)
+        except (StockDataError, ValueError) as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+
+    @app_commands.command(name="jual", description="Jual saham virtual (termasuk fee jual 0.25%)")
+    @app_commands.describe(
+        kode_saham="Kode saham BEI (contoh: BBCA)",
+        lot="Jumlah lot yang ingin dijual",
+        harga="Opsional: harga jual custom (kosongkan untuk pakai harga pasar terbaru)",
+    )
+    @app_commands.autocomplete(kode_saham=ticker_autocomplete)
+    async def jual(
+        self,
+        interaction: discord.Interaction,
+        kode_saham: str,
+        lot: app_commands.Range[int, 1, 100000],
+        harga: app_commands.Range[int, 1, 1000000] | None = None,
+    ) -> None:
+        await interaction.response.defer(thinking=True)
+        try:
+            symbol = normalize_idx_ticker(kode_saham)
+            if harga is not None:
+                exec_price = float(harga)
+            else:
+                prices = await asyncio.to_thread(fetch_latest_prices, [symbol])
+                exec_price = prices.get(symbol, 0.0)
+                if exec_price <= 0:
+                    await interaction.followup.send(f"⚠️ Harga pasar untuk `{symbol}` tidak ditemukan.", ephemeral=True)
+                    return
+
+            tx = self.storage.paper_sell(interaction.user.id, symbol, int(lot), exec_price)
+            pf = self.storage.get_paper_portfolio(interaction.user.id)
+            pnl = tx.realized_pnl or 0.0
+            code = display_ticker(symbol)
+            color = discord.Color.green() if pnl >= 0 else discord.Color.red()
+            embed = discord.Embed(
+                title=f"🔴 Simulasi Jual Berhasil — {code}",
+                description=(
+                    f"**Jumlah:** `{tx.lots:,} lot` ({tx.lots * 100:,} lembar)\n"
+                    f"**Harga:** {_fmt_price(tx.price)}\n"
+                    f"**Fee Jual (0,25%):** Rp {tx.fee:,.0f}\n"
+                    f"**Hasil Bersih:** Rp {tx.total:,.0f}\n"
+                    f"**Profit/Loss Realisasi:** `Rp {pnl:+,.0f}`\n"
+                    f"**Saldo Virtual:** Rp {pf.cash:,.0f}"
+                ),
+                color=color,
+            )
+            embed.set_footer(text="Mode Simulasi (Paper Trading) — bukan transaksi uang asli.")
+            await interaction.followup.send(embed=embed)
+        except (StockDataError, ValueError) as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+
+    @app_commands.command(name="portofolio", description="Lihat saldo virtual, posisi terbuka, dan P&L simulasi Anda")
+    async def portofolio(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True)
+        pf = self.storage.get_paper_portfolio(interaction.user.id)
+        symbols = [p.symbol for p in pf.positions]
+        latest_prices: dict[str, float] = {}
+        if symbols:
+            try:
+                latest_prices = await asyncio.to_thread(fetch_latest_prices, symbols)
+            except Exception:
+                latest_prices = {}
+
+        total_market_val = 0.0
+        lines: list[str] = []
+        for pos in pf.positions:
+            cur_price = latest_prices.get(pos.symbol, pos.avg_price)
+            market_val = pos.lots * 100 * cur_price
+            cost_val = pos.lots * 100 * pos.avg_price
+            pnl_rp = market_val - cost_val
+            pnl_pct = (pnl_rp / cost_val * 100.0) if cost_val > 0 else 0.0
+            total_market_val += market_val
+            icon = "🟢" if pnl_rp >= 0 else "🔴"
+            lines.append(
+                f"{icon} **{display_ticker(pos.symbol)}** — `{pos.lots:,} lot` | "
+                f"Avg {_fmt_price(pos.avg_price)} → {_fmt_price(cur_price)} | "
+                f"`Rp {pnl_rp:+,.0f}` (`{pnl_pct:+.2f}%`)"
+            )
+
+        equity = pf.cash + total_market_val
+        total_return_rp = equity - pf.initial_cash
+        total_return_pct = (total_return_rp / pf.initial_cash * 100.0) if pf.initial_cash > 0 else 0.0
+        color = discord.Color.green() if total_return_rp >= 0 else discord.Color.red()
+
+        embed = discord.Embed(
+            title=f"💼 Portofolio Simulasi — {interaction.user.display_name}",
+            description=(
+                f"**Modal Awal:** Rp {pf.initial_cash:,.0f}\n"
+                f"**Kas Tersedia:** Rp {pf.cash:,.0f}\n"
+                f"**Nilai Saham:** Rp {total_market_val:,.0f}\n"
+                f"**Total Ekuitas:** Rp {equity:,.0f} (`Rp {total_return_rp:+,.0f}` / `{total_return_pct:+.2f}%`)"
+            ),
+            color=color,
+        )
+        embed.add_field(
+            name="Posisi Terbuka",
+            value="\n".join(lines) if lines else "Belum ada saham. Gunakan `/simulasi beli` untuk mulai latihan!",
+            inline=False,
+        )
+        embed.set_footer(text="Mode Simulasi (Paper Trading) — gunakan /simulasi reset untuk mengulang modal.")
+        await interaction.followup.send(embed=embed)
+
+    @app_commands.command(name="riwayat", description="Lihat riwayat transaksi simulasi terakhir Anda")
+    async def riwayat(self, interaction: discord.Interaction) -> None:
+        txs = self.storage.get_paper_transactions(interaction.user.id, limit=10)
+        if not txs:
+            await interaction.response.send_message(
+                "ℹ️ Belum ada riwayat transaksi simulasi.", ephemeral=True
+            )
+            return
+
+        lines: list[str] = []
+        for tx in txs:
+            icon = "🟢" if tx.side == "BUY" else "🔴"
+            pnl_txt = f" | P&L `Rp {tx.realized_pnl:+,.0f}`" if tx.realized_pnl is not None else ""
+            lines.append(
+                f"{icon} **{tx.side} {display_ticker(tx.symbol)}** `{tx.lots:,} lot` @ {_fmt_price(tx.price)}{pnl_txt}"
+            )
+        embed = discord.Embed(
+            title=f"🧾 Riwayat Simulasi — {interaction.user.display_name}",
+            description="\n".join(lines),
+            color=discord.Color.blurple(),
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(name="reset", description="Reset akun simulasi dengan modal virtual baru")
+    @app_commands.describe(modal="Modal awal virtual dalam Rupiah (default: 100.000.000)")
+    async def reset(
+        self,
+        interaction: discord.Interaction,
+        modal: app_commands.Range[int, 100000, 100000000000] = int(DEFAULT_PAPER_CASH),
+    ) -> None:
+        self.storage.reset_paper_account(interaction.user.id, float(modal))
+        await interaction.response.send_message(
+            f"🔄 Akun simulasi di-reset dengan modal virtual **Rp {modal:,.0f}**.",
+            ephemeral=True,
+        )
+
+
+class JurnalGroup(app_commands.Group):
+    """Slash command group for personal trading journal & performance tracking."""
+
+    def __init__(self, storage: BotStorage) -> None:
+        super().__init__(name="jurnal", description="Catat & evaluasi hasil trading Anda secara disiplin")
+        self.storage = storage
+
+    @app_commands.command(name="catat", description="Catat transaksi yang sudah selesai ke jurnal trading")
+    @app_commands.describe(
+        kode_saham="Kode saham BEI (contoh: BBCA)",
+        harga_beli="Harga beli rata-rata (Rp)",
+        harga_jual="Harga jual rata-rata (Rp)",
+        lot="Jumlah lot",
+        alasan="Catatan singkat alasan entry/exit atau evaluasi",
+    )
+    @app_commands.autocomplete(kode_saham=ticker_autocomplete)
+    async def catat(
+        self,
+        interaction: discord.Interaction,
+        kode_saham: str,
+        harga_beli: app_commands.Range[int, 1, 1000000],
+        harga_jual: app_commands.Range[int, 1, 1000000],
+        lot: app_commands.Range[int, 1, 100000],
+        alasan: str = "",
+    ) -> None:
+        try:
+            symbol = normalize_idx_ticker(kode_saham)
+            entry = self.storage.add_journal_entry(
+                user_id=interaction.user.id,
+                symbol=symbol,
+                entry_price=float(harga_beli),
+                exit_price=float(harga_jual),
+                lots=int(lot),
+                reason=alasan,
+            )
+            icon = "🟢" if entry.pnl_rp >= 0 else "🔴"
+            await interaction.response.send_message(
+                f"{icon} Jurnal **#{entry.id}** tersimpan: **{display_ticker(symbol)}** "
+                f"`{entry.lots:,} lot` ({_fmt_price(entry.entry_price)} → {_fmt_price(entry.exit_price)}) | "
+                f"Net P&L: `Rp {entry.pnl_rp:+,.0f}` (`{entry.pnl_pct:+.2f}%`)",
+                ephemeral=True,
+            )
+        except (StockDataError, ValueError) as exc:
+            await interaction.response.send_message(f"⚠️ {exc}", ephemeral=True)
+
+    @app_commands.command(name="daftar", description="Lihat 10 catatan jurnal trading terakhir Anda")
+    async def daftar(self, interaction: discord.Interaction) -> None:
+        entries = self.storage.get_journal_entries(interaction.user.id, limit=10)
+        if not entries:
+            await interaction.response.send_message(
+                "ℹ️ Jurnal Anda masih kosong. Gunakan `/jurnal catat` untuk mulai mencatat.",
+                ephemeral=True,
+            )
+            return
+
+        lines: list[str] = []
+        for e in entries:
+            icon = "🟢" if e.pnl_rp >= 0 else "🔴"
+            note = f" — *{e.reason}*" if e.reason else ""
+            lines.append(
+                f"{icon} **#{e.id} {display_ticker(e.symbol)}** `{e.lots:,} lot` | "
+                f"{_fmt_price(e.entry_price)} → {_fmt_price(e.exit_price)} | "
+                f"`{e.pnl_pct:+.2f}%` (`Rp {e.pnl_rp:+,.0f}`){note}"
+            )
+        embed = discord.Embed(
+            title=f"📓 Jurnal Trading — {interaction.user.display_name}",
+            description="\n".join(lines),
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(text="Perhitungan P&L sudah memperhitungkan fee default beli 0,15% & jual 0,25%.")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(name="statistik", description="Lihat statistik win rate & rata-rata P&L dari jurnal Anda")
+    async def statistik(self, interaction: discord.Interaction) -> None:
+        stats = self.storage.get_journal_stats(interaction.user.id)
+        if stats.total_trades == 0:
+            await interaction.response.send_message(
+                "ℹ️ Belum ada data jurnal untuk dihitung.", ephemeral=True
+            )
+            return
+
+        color = discord.Color.green() if stats.total_pnl_rp >= 0 else discord.Color.red()
+        embed = discord.Embed(
+            title=f"📊 Statistik Jurnal — {interaction.user.display_name}",
+            description=(
+                f"**Total Transaksi:** {stats.total_trades} "
+                f"(✅ {stats.winning_trades} profit | ❌ {stats.losing_trades} rugi | ➖ {stats.breakeven_trades} impas)\n"
+                f"**Win Rate:** `{stats.win_rate_pct:.1f}%`\n"
+                f"**Total P&L Bersih:** `Rp {stats.total_pnl_rp:+,.0f}`\n"
+                f"**Rata-rata Return/Trade:** `{stats.avg_pnl_pct:+.2f}%`\n"
+                f"**Terbaik / Terburuk:** `{stats.best_pnl_pct:+.2f}%` / `{stats.worst_pnl_pct:+.2f}%`"
+            ),
+            color=color,
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(name="hapus", description="Hapus catatan jurnal berdasarkan ID")
+    @app_commands.describe(entry_id="ID jurnal yang ingin dihapus (lihat di /jurnal daftar)")
+    async def hapus(self, interaction: discord.Interaction, entry_id: int) -> None:
+        deleted = self.storage.delete_journal_entry(entry_id, interaction.user.id)
+        if deleted:
+            await interaction.response.send_message(f"🗑️ Catatan jurnal **#{entry_id}** dihapus.", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"⚠️ Catatan jurnal **#{entry_id}** tidak ditemukan.", ephemeral=True)
+
+
 class WatchlistGroup(app_commands.Group):
     """Slash command group for managing personal IDX stock watchlist."""
 
@@ -447,6 +767,8 @@ def create_bot(settings: Settings) -> IDXStockBot:
     """Create and configure bot instance with all slash commands."""
     bot = IDXStockBot(settings)
     bot.tree.add_command(WatchlistGroup(bot.storage))
+    bot.tree.add_command(SimulasiGroup(bot.storage))
+    bot.tree.add_command(JurnalGroup(bot.storage))
 
     @bot.tree.command(name="analisis", description="Analisis saham Indonesia (BEI/IDX) & rekomendasi BUY/SELL/HOLD")
     @app_commands.describe(
@@ -927,6 +1249,235 @@ def create_bot(settings: Settings) -> IDXStockBot:
             f"✅ Ringkasan pasar BEI otomatis (09:05, **15:35 BSJP**, & 16:15 WIB) akan dikirim ke <#{target_channel_id}>."
         )
 
+    @bot.tree.command(
+        name="cek_aman",
+        description="Checklist keamanan sebelum membeli saham BEI (khusus pemula)",
+    )
+    @app_commands.describe(kode_saham="Kode saham BEI yang ingin dicek (contoh: BBCA)")
+    @app_commands.autocomplete(kode_saham=ticker_autocomplete)
+    async def cek_aman_cmd(interaction: discord.Interaction, kode_saham: str) -> None:
+        await interaction.response.defer(thinking=True)
+        try:
+            analysis = await asyncio.to_thread(analyze_stock, kode_saham, "6mo")
+            report = evaluate_safety_check(analysis)
+            if report.rating == "AMAN":
+                color, badge = discord.Color.green(), "🟢"
+            elif report.rating == "HATI-HATI":
+                color, badge = discord.Color.gold(), "🟡"
+            else:
+                color, badge = discord.Color.red(), "🔴"
+
+            lines: list[str] = []
+            for item in report.items:
+                icon = "✅" if item.severity == "ok" else ("⚠️" if item.severity == "warn" else "🛑")
+                lines.append(f"{icon} **{item.name}** — {item.detail}")
+
+            embed = discord.Embed(
+                title=f"{badge} Checklist Aman: {report.display_symbol} — {report.rating}",
+                description=(
+                    f"**{report.company_name}** | Harga: {_fmt_price(report.last_price)}\n"
+                    f"**Lolos Cek:** `{report.passed_count}/{report.total_checks}`\n\n"
+                    + "\n".join(lines)
+                ),
+                color=color,
+            )
+            embed.set_footer(text=DISCLAIMER_TEXT)
+            await interaction.followup.send(embed=embed)
+        except StockDataError as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+
+    @bot.tree.command(
+        name="kalkulator_fee",
+        description="Hitung fee broker beli/jual, profit bersih, dan harga impas (BEP)",
+    )
+    @app_commands.describe(
+        harga_beli="Harga beli per lembar (Rp)",
+        harga_jual="Harga jual per lembar (Rp)",
+        lot="Jumlah lot (1 lot = 100 lembar)",
+        fee_beli="Fee beli broker dalam % (default: 0.15)",
+        fee_jual="Fee jual broker dalam % (default: 0.25)",
+    )
+    async def kalkulator_fee_cmd(
+        interaction: discord.Interaction,
+        harga_beli: app_commands.Range[int, 1, 1000000],
+        harga_jual: app_commands.Range[int, 1, 1000000],
+        lot: app_commands.Range[int, 1, 1000000],
+        fee_beli: app_commands.Range[float, 0.0, 5.0] = 0.15,
+        fee_jual: app_commands.Range[float, 0.0, 5.0] = 0.25,
+    ) -> None:
+        try:
+            res = calculate_fee_and_bep(
+                entry_price=float(harga_beli),
+                exit_price=float(harga_jual),
+                lots=int(lot),
+                buy_fee_pct=float(fee_beli),
+                sell_fee_pct=float(fee_jual),
+            )
+            color = discord.Color.green() if res.net_pnl_rp >= 0 else discord.Color.red()
+            embed = discord.Embed(
+                title="💸 Kalkulator Fee Broker & BEP",
+                description=(
+                    f"**Pembelian:** `{res.lots:,} lot` @ {_fmt_price(res.entry_price)} = Rp {res.gross_buy:,.0f}\n"
+                    f"**Fee Beli ({res.buy_fee_pct:.2f}%):** Rp {res.buy_fee:,.0f} (Total modal: Rp {res.total_cost:,.0f})\n"
+                    f"**Penjualan:** `{res.lots:,} lot` @ {_fmt_price(res.exit_price)} = Rp {res.gross_sell:,.0f}\n"
+                    f"**Fee Jual ({res.sell_fee_pct:.2f}%):** Rp {res.sell_fee:,.0f} (Diterima: Rp {res.net_proceeds:,.0f})\n\n"
+                    f"**Profit/Loss Bersih:** `Rp {res.net_pnl_rp:+,.0f}` (`{res.net_pnl_pct:+.2f}%`)\n"
+                    f"**Harga Impas (BEP):** **{_fmt_price(res.bep_tick)}** *(eksak: Rp {res.bep_exact:,.2f})*"
+                ),
+                color=color,
+            )
+            embed.set_footer(text="Harga BEP dibulatkan ke atas sesuai fraksi harga (tick size) BEI.")
+            await interaction.response.send_message(embed=embed)
+        except StockDataError as exc:
+            await interaction.response.send_message(f"⚠️ {exc}", ephemeral=True)
+
+    @bot.tree.command(
+        name="avg_down",
+        description="Simulasi harga rata-rata baru & BEP jika melakukan average down/up",
+    )
+    @app_commands.describe(
+        lot_lama="Jumlah lot yang dimiliki saat ini",
+        avg_lama="Harga rata-rata beli saat ini (Rp)",
+        lot_tambah="Jumlah lot tambahan yang akan dibeli",
+        harga_tambah="Harga beli tambahan (Rp)",
+        fee_beli="Fee beli broker dalam % (default: 0.15)",
+        fee_jual="Fee jual broker dalam % (default: 0.25)",
+    )
+    async def avg_down_cmd(
+        interaction: discord.Interaction,
+        lot_lama: app_commands.Range[int, 1, 1000000],
+        avg_lama: app_commands.Range[int, 1, 1000000],
+        lot_tambah: app_commands.Range[int, 1, 1000000],
+        harga_tambah: app_commands.Range[int, 1, 1000000],
+        fee_beli: app_commands.Range[float, 0.0, 5.0] = 0.15,
+        fee_jual: app_commands.Range[float, 0.0, 5.0] = 0.25,
+    ) -> None:
+        try:
+            res = calculate_avg_down(
+                current_lots=int(lot_lama),
+                current_avg=float(avg_lama),
+                add_lots=int(lot_tambah),
+                add_price=float(harga_tambah),
+                buy_fee_pct=float(fee_beli),
+                sell_fee_pct=float(fee_jual),
+            )
+            embed = discord.Embed(
+                title="📉 Simulasi Average Down / Up",
+                description=(
+                    f"**Posisi Lama:** `{res.current_lots:,} lot` @ {_fmt_price(res.current_avg)} "
+                    f"(Modal: Rp {res.old_total_cost:,.0f})\n"
+                    f"**Tambahan:** `{res.add_lots:,} lot` @ {_fmt_price(res.add_price)} "
+                    f"(+fee: Rp {res.add_total_cost:,.0f})\n\n"
+                    f"**Total Posisi Baru:** `{res.total_lots:,} lot` (Total modal: Rp {res.new_total_cost:,.0f})\n"
+                    f"**Average Baru:** **Rp {res.new_avg:,.2f}**\n"
+                    f"**BEP Jual Baru:** **{_fmt_price(res.new_bep_tick)}**\n"
+                    f"**Floating P&L di harga {_fmt_price(res.add_price)}:** "
+                    f"`{res.loss_before_pct:+.2f}%` → `{res.loss_after_pct:+.2f}%`"
+                ),
+                color=discord.Color.teal(),
+            )
+            embed.set_footer(
+                text="Tips pemula: Jangan average down saham yang sedang downtrend kuat tanpa alasan jelas."
+            )
+            await interaction.response.send_message(embed=embed)
+        except StockDataError as exc:
+            await interaction.response.send_message(f"⚠️ {exc}", ephemeral=True)
+
+    @bot.tree.command(
+        name="kamus",
+        description="Kamus istilah saham & indikator teknikal BEI dengan bahasa sederhana",
+    )
+    @app_commands.describe(istilah="Pilih atau ketik istilah (mis. ARA, BSJP, RSI, DIVIDEND_TRAP)")
+    @app_commands.autocomplete(istilah=glossary_autocomplete)
+    async def kamus_cmd(interaction: discord.Interaction, istilah: str) -> None:
+        result = lookup_glossary(istilah)
+        if result is None:
+            available = ", ".join(f"`{k}`" for k in list(IDX_GLOSSARY.keys())[:15])
+            await interaction.response.send_message(
+                f"ℹ️ Istilah `{istilah}` tidak ditemukan. Contoh istilah yang tersedia:\n{available} ...",
+                ephemeral=True,
+            )
+            return
+
+        _, title, desc = result
+        embed = discord.Embed(
+            title=f"📖 Kamus Saham — {title}",
+            description=desc,
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(text="Edukasi trading pemula BEI/IDX.")
+        await interaction.response.send_message(embed=embed)
+
+    @bot.tree.command(
+        name="dividen",
+        description="Cek informasi dividend yield, ex-date, dan riwayat dividen saham BEI",
+    )
+    @app_commands.describe(kode_saham="Kode saham BEI (contoh: BBCA, BBRI, ITMG)")
+    @app_commands.autocomplete(kode_saham=ticker_autocomplete)
+    async def dividen_cmd(interaction: discord.Interaction, kode_saham: str) -> None:
+        await interaction.response.defer(thinking=True)
+        try:
+            info = await asyncio.to_thread(fetch_dividend_info, kode_saham)
+            yield_txt = f"{info.dividend_yield_pct:.2f}%" if info.dividend_yield_pct is not None else "-"
+            rate_txt = f"Rp {info.dividend_rate:,.0f}/lembar" if info.dividend_rate is not None else "-"
+            payout_txt = f"{info.payout_ratio_pct:.1f}%" if info.payout_ratio_pct is not None else "-"
+            ex_txt = info.ex_dividend_date or "-"
+
+            history_lines = (
+                "\n".join(f"• {d}: Rp {amt:,.2f}/lembar" for d, amt in info.recent_payouts)
+                if info.recent_payouts
+                else "Belum ada riwayat dividen tercatat."
+            )
+
+            embed = discord.Embed(
+                title=f"💰 Info Dividen — {info.display_symbol} ({info.company_name})",
+                description=(
+                    f"**Dividend Yield:** `{yield_txt}`\n"
+                    f"**Dividen Tahunan:** {rate_txt}\n"
+                    f"**Payout Ratio:** {payout_txt}\n"
+                    f"**Ex-Dividend Date:** {ex_txt}"
+                ),
+                color=discord.Color.gold(),
+            )
+            embed.add_field(name="Riwayat Pembagian Terakhir", value=history_lines, inline=False)
+            embed.set_footer(
+                text="⚠️ Waspadai dividend trap: harga saham sering turun setelah ex-date. " + DISCLAIMER_TEXT
+            )
+            await interaction.followup.send(embed=embed)
+        except StockDataError as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+
+    @bot.tree.command(
+        name="berita",
+        description="Lihat berita terbaru terkait saham BEI tertentu",
+    )
+    @app_commands.describe(kode_saham="Kode saham BEI (contoh: BBCA, TLKM)")
+    @app_commands.autocomplete(kode_saham=ticker_autocomplete)
+    async def berita_cmd(interaction: discord.Interaction, kode_saham: str) -> None:
+        await interaction.response.defer(thinking=True)
+        try:
+            code, items = await asyncio.to_thread(fetch_stock_news, kode_saham, 5)
+            if not items:
+                await interaction.followup.send(
+                    f"ℹ️ Belum ada berita terbaru untuk **{code}** di sumber Yahoo Finance."
+                )
+                return
+
+            lines: list[str] = []
+            for item in items:
+                title_part = f"[{item.title}]({item.link})" if item.link else f"**{item.title}**"
+                lines.append(f"• {title_part}\n  _{item.publisher} • {item.published_at}_")
+
+            embed = discord.Embed(
+                title=f"📰 Berita Terbaru — {code}",
+                description="\n\n".join(lines),
+                color=discord.Color.blurple(),
+            )
+            embed.set_footer(text="Sumber: Yahoo Finance. Selalu verifikasi berita dari sumber resmi.")
+            await interaction.followup.send(embed=embed)
+        except StockDataError as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+
     @bot.tree.command(name="bantuan", description="Panduan penggunaan bot analisis saham BEI")
     async def bantuan_cmd(interaction: discord.Interaction) -> None:
         embed = discord.Embed(
@@ -935,19 +1486,39 @@ def create_bot(settings: Settings) -> IDXStockBot:
             color=discord.Color.blurple(),
         )
         embed.add_field(
-            name="Daftar Perintah",
+            name="Analisis & Screener",
             value=(
-                "• `/analisis <kode_saham> [periode]` — Analisis lengkap (RSI, MFI, OBV, MA Cross 9/26) + chart + TP/SL\n"
+                "• `/analisis <kode_saham> [periode]` — Analisis lengkap + ringkasan bahasa awam + chart + TP/SL\n"
+                "• `/cek_aman <kode_saham>` — Checklist keamanan sebelum beli (khusus pemula)\n"
                 "• `/cari_harga <min> <max> [filter]` — Cari saham di rentang harga + analisisnya\n"
                 "• `/screener <kategori> [filter]` — Scan sinyal per sektor (`buy_only`, `oversold`, `volume_tinggi`, dll.)\n"
                 "• `/bsjp [kategori] [harga_min] [harga_max] [skor_min]` — Screener BSJP (Beli Sore Jual Pagi) + TP/SL ketat\n"
                 "• `/bandingkan <saham1> <saham2>` — Bandingkan 2 saham secara berdampingan\n"
-                "• `/kalkulator_lot <modal> <risiko%> <saham>` — Hitung jumlah lot BEI sesuai manajemen risiko\n"
                 "• `/backtest <kode_saham> [periode]` — Uji win rate strategi MA Cross 9/26 + RSI\n"
+                "• `/ihsg` — Ringkasan IHSG & saham blue chip utama"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Kalkulator, Edukasi & Info",
+            value=(
+                "• `/kalkulator_lot <modal> <risiko%> <saham>` — Hitung jumlah lot BEI sesuai manajemen risiko\n"
+                "• `/kalkulator_fee <beli> <jual> <lot>` — Hitung fee broker, profit bersih & BEP\n"
+                "• `/avg_down <lot_lama> <avg_lama> <lot_baru> <harga_baru>` — Simulasi average down & BEP baru\n"
+                "• `/kamus <istilah>` — Kamus istilah saham BEI & indikator teknikal\n"
+                "• `/dividen <kode_saham>` — Yield, ex-date, dan riwayat dividen\n"
+                "• `/berita <kode_saham>` — Berita terbaru emiten"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Simulasi, Jurnal & Notifikasi",
+            value=(
+                "• `/simulasi beli|jual|portofolio|riwayat|reset` — Paper trading modal virtual\n"
+                "• `/jurnal catat|daftar|statistik|hapus` — Jurnal & evaluasi win rate trading\n"
                 "• `/watchlist tambah|hapus|cek` — Kelola daftar pantauan saham Anda\n"
                 "• `/alert_tambah|alert_daftar|alert_hapus` — Notifikasi harga otomatis\n"
-                "• `/jadwal_harian` — Ringkasan pasar otomatis 09:05, 15:35 (BSJP), & 16:15 WIB\n"
-                "• `/ihsg` — Ringkasan IHSG & saham blue chip utama"
+                "• `/jadwal_harian` — Ringkasan pasar otomatis 09:05, 15:35 (BSJP), & 16:15 WIB"
             ),
             inline=False,
         )
